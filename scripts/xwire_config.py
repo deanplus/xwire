@@ -295,6 +295,13 @@ def validate_profile(
             dep.get("source_in_repo"), proj, f"grok_box.runtime_deps[{idx}].source_in_repo"
         )
         dep_copy = dict(dep)
+        declared_sha = dep.get("expected_sha256") if "expected_sha256" in dep else dep.get("sha256")
+        if declared_sha is not None:
+            if not isinstance(declared_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", declared_sha.strip()):
+                raise ConfigError(
+                    f"grok_box.runtime_deps[{idx}] declared sha256 must be a 64-char hex string"
+                )
+            dep_copy["declared_sha256"] = declared_sha.strip().lower()
         dep_copy["resolved_source_path"] = str(dep_src)
         resolved_deps.append(dep_copy)
 
@@ -396,6 +403,8 @@ def to_xurl_profile_dict(validated: dict[str, Any]) -> dict[str, Any]:
         "list_filter": si["list_filter"],
         "list_max_pages": int(xcfg["list_max_pages"]),
         "gap_max_pages": int(xcfg["gap_max_pages"]),
+        "data_root": Path(paths["data_root"]),
+        "wiki_root": Path(paths["wiki_root"]),
         "work_root": Path(paths["work_root"]),
         "reports_dir": Path(paths["reports_dir"]),
         "roster_file": Path(paths["roster_path"]),

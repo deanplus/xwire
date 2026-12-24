@@ -115,18 +115,31 @@ def _format_runtime_deps(deps: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _strip_runtime_abs_paths_for_fingerprint(ctx: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of sanitized context excluding checkout-specific absolute paths."""
+    cleaned = json.loads(json.dumps(ctx, ensure_ascii=False))
+    box = cleaned.get("grok_box")
+    if isinstance(box, dict) and isinstance(box.get("runtime_deps"), list):
+        for dep in box["runtime_deps"]:
+            if isinstance(dep, dict):
+                dep.pop("resolved_source_path", None)
+    return cleaned
+
+
 def compute_source_fingerprint(
     *,
     template_bytes: bytes,
     runbook_bytes: bytes,
     sanitized_profile_context: dict[str, Any],
     dep_hashes: dict[str, str],
+    roster_sha256: str | None = None,
 ) -> str:
     payload = {
         "template_sha256": sha256_bytes(template_bytes),
         "runbook_sha256": sha256_bytes(runbook_bytes),
-        "profile_context": sanitized_profile_context,
+        "profile_context": _strip_runtime_abs_paths_for_fingerprint(sanitized_profile_context),
         "runtime_deps_sha256": dep_hashes,
+        "roster_sha256": roster_sha256,
     }
     return sha256_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
@@ -217,7 +230,15 @@ def render_profile(
     runbook_bytes = runbook_path.read_bytes()
     sanitized_ctx = build_render_context(validated_profile)
 
-    # Compute runtime dependency SHA-256s from repo files
+    # Verify required roster file exists and is non-empty before building
+    roster_abs = Path(validated_profile["paths"]["roster_path"])
+    if not roster_abs.is_file() or roster_abs.stat().st_size == 0:
+        raise RenderError(
+            f"Required roster file missing or empty: {validated_profile['paths']['roster_file']} ({roster_abs})"
+        )
+    roster_sha256 = sha256_file(roster_abs)
+
+    # Compute runtime dependency SHA-256s from repo files and enforce any declared_sha256
     dep_records: list[dict[str, Any]] = []
     dep_hashes: dict[str, str] = {}
     for dep in sanitized_ctx["grok_box"].get("runtime_deps") or []:
@@ -225,24 +246,37 @@ def render_profile(
         if not src_path.is_file():
             raise RenderError(f"Runtime dependency source not found: {src_path}")
         digest = sha256_file(src_path)
+        declared_sha = dep.get("declared_sha256") or dep.get("expected_sha256") or dep.get("sha256")
+        if isinstance(declared_sha, str) and declared_sha.strip():
+            declared_norm = declared_sha.strip().lower()
+            if declared_norm != digest:
+                if bool(dep.get("required", False)):
+                    raise RenderError(
+                        f"Required runtime dependency declared SHA-256 mismatch for {dep['name']}: "
+                        f"declared={declared_norm[:12]} actual={digest[:12]}"
+                    )
+        else:
+            declared_norm = None
         dep_hashes[dep["name"]] = digest
-        dep_records.append(
-            {
-                "name": dep["name"],
-                "source_in_repo": dep["source_in_repo"],
-                "box_target_path": dep["box_target_path"],
-                "sha256": digest,
-                "required": bool(dep.get("required", False)),
-                "fallback_policy": dep.get("fallback_policy", "disclose"),
-                "cli_contract": dep.get("cli_contract", ""),
-            }
-        )
+        rec: dict[str, Any] = {
+            "name": dep["name"],
+            "source_in_repo": dep["source_in_repo"],
+            "box_target_path": dep["box_target_path"],
+            "sha256": digest,
+            "required": bool(dep.get("required", False)),
+            "fallback_policy": dep.get("fallback_policy", "disclose"),
+            "cli_contract": dep.get("cli_contract", ""),
+        }
+        if declared_norm is not None:
+            rec["declared_sha256"] = declared_norm
+        dep_records.append(rec)
 
     source_sha256 = compute_source_fingerprint(
         template_bytes=template_bytes,
         runbook_bytes=runbook_bytes,
         sanitized_profile_context=sanitized_ctx,
         dep_hashes=dep_hashes,
+        roster_sha256=roster_sha256,
     )
 
     profile_name = sanitized_ctx["profile"]
@@ -327,9 +361,6 @@ def render_profile(
     rendered_bytes = rendered.encode("utf-8")
     prompt_sha256 = sha256_bytes(rendered_bytes)
 
-    roster_abs = Path(validated_profile["paths"]["roster_path"])
-    roster_sha256 = sha256_file(roster_abs) if roster_abs.is_file() else None
-
     baseline_bytes = LEGACY_BYTE_BASELINES.get(profile_name)
     delta_pct = (
         round((len(rendered_bytes) - baseline_bytes) / baseline_bytes * 100.0, 2)
@@ -385,11 +416,17 @@ def render_profile(
     }
 
 
+def _is_valid_sha256(val: Any) -> bool:
+    return isinstance(val, str) and bool(re.fullmatch(r"[0-9a-f]{64}", val))
+
+
 def verify_box_preflight(
     manifest: dict[str, Any],
     box_file_resolver: Any,
+    *,
+    verify_prompt: bool = True,
 ) -> dict[str, Any]:
-    """Verify required/optional Box runtime dependencies against manifest SHA-256s.
+    """Verify roster integrity, rendered prompt, declared hashes, and Box runtime deps.
 
     `box_file_resolver(box_target_path: str) -> bytes | None` reads target files on Box.
     """
@@ -397,11 +434,56 @@ def verify_box_preflight(
     degraded_disclosures: list[dict[str, str]] = []
     verified: list[str] = []
 
-    for dep in manifest.get("runtime_deps") or []:
+    # 1. Roster integrity check
+    roster = manifest.get("roster")
+    if not isinstance(roster, dict) or not roster.get("exists") or not _is_valid_sha256(roster.get("sha256")):
+        blocking_errors.append("Manifest roster is missing or lacks a valid SHA-256")
+    else:
+        verified.append("roster")
+
+    # 2. Rendered prompt artifact check
+    prompt_meta = manifest.get("prompt")
+    if not isinstance(prompt_meta, dict) or not _is_valid_sha256(prompt_meta.get("sha256")) or not prompt_meta.get("box_target_path"):
+        blocking_errors.append("Manifest prompt metadata is incomplete or lacks a valid SHA-256")
+    elif verify_prompt:
+        p_target = str(prompt_meta["box_target_path"])
+        p_expected = str(prompt_meta["sha256"])
+        p_content = box_file_resolver(p_target)
+        if p_content is None:
+            blocking_errors.append(f"Rendered prompt missing on Box: {p_target}")
+        else:
+            p_actual = sha256_bytes(p_content)
+            if p_actual != p_expected:
+                blocking_errors.append(
+                    f"Rendered prompt SHA-256 mismatch on Box ({p_target}): "
+                    f"expected={p_expected[:12]} actual={p_actual[:12]}"
+                )
+            else:
+                verified.append("prompt")
+
+    # 3. Runtime dependencies (declared hash + Box actual hash)
+    deps = manifest.get("runtime_deps")
+    if not isinstance(deps, list) or len(deps) == 0:
+        blocking_errors.append("Manifest runtime_deps is missing or empty")
+        deps = []
+
+    for dep in deps:
         name = dep["name"]
         target = dep["box_target_path"]
-        expected = dep["sha256"]
+        expected = dep.get("sha256")
+        declared = dep.get("declared_sha256")
         required = bool(dep.get("required"))
+        if not _is_valid_sha256(expected):
+            if required:
+                blocking_errors.append(f"Required Box dependency has invalid manifest SHA-256: {name}")
+            continue
+        if declared is not None and declared != expected:
+            if required:
+                blocking_errors.append(
+                    f"Required Box dependency declared SHA-256 mismatch for {name}: "
+                    f"declared={str(declared)[:12]} manifest={str(expected)[:12]}"
+                )
+                continue
         content = box_file_resolver(target)
         if content is None:
             if required:

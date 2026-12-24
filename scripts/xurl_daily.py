@@ -62,8 +62,13 @@ TWEET_FIELDS = (
 PROJECT_ROOT = xwire_config.PROJECT_ROOT
 DATA_ROOT = xwire_config.resolve_data_root()
 WIKI_ROOT = xwire_config.resolve_wiki_root()
+_EXPLICIT_WIKI_ROOT: Path | None = (
+    Path(os.getenv("XWIRE_WIKI_ROOT")).expanduser().resolve()
+    if os.getenv("XWIRE_WIKI_ROOT", "").strip()
+    else None
+)
 LEGACY_CRYPTO_CACHE = WIKI_ROOT / "tmp" / "crypto-daily-xurl" / "author_cache.json"
-DEFAULT_SHARED_CACHE = DATA_ROOT / "shared" / "author_cache.json"
+DEFAULT_SHARED_CACHE = DATA_ROOT / "xurl-daily" / "author_cache.json"
 _IN_SELF_TEST = False
 
 AUTHOR_SOURCE_RANK: dict[str, int] = {
@@ -84,10 +89,16 @@ def _configure_roots(
     data_root: str | Path | None = None,
     wiki_root: str | Path | None = None,
 ) -> tuple[Path, Path]:
-    global DATA_ROOT, WIKI_ROOT, DEFAULT_SHARED_CACHE, LEGACY_CRYPTO_CACHE
+    global DATA_ROOT, WIKI_ROOT, _EXPLICIT_WIKI_ROOT, DEFAULT_SHARED_CACHE, LEGACY_CRYPTO_CACHE
     DATA_ROOT = xwire_config.resolve_data_root(data_root)
+    if wiki_root is not None:
+        _EXPLICIT_WIKI_ROOT = Path(wiki_root).expanduser().resolve()
+    elif os.getenv("XWIRE_WIKI_ROOT", "").strip():
+        _EXPLICIT_WIKI_ROOT = Path(os.getenv("XWIRE_WIKI_ROOT")).expanduser().resolve()
+    else:
+        _EXPLICIT_WIKI_ROOT = None
     WIKI_ROOT = xwire_config.resolve_wiki_root(wiki_root)
-    DEFAULT_SHARED_CACHE = DATA_ROOT / "shared" / "author_cache.json"
+    DEFAULT_SHARED_CACHE = DATA_ROOT / "xurl-daily" / "author_cache.json"
     LEGACY_CRYPTO_CACHE = WIKI_ROOT / "tmp" / "crypto-daily-xurl" / "author_cache.json"
     return DATA_ROOT, WIKI_ROOT
 
@@ -118,14 +129,19 @@ def load_runtime_profile(
 ) -> dict[str, Any]:
     """Load a profile from YAML (Fail-Fast in production) or return injected test fixture."""
     d_root = xwire_config.resolve_data_root(data_root) if data_root is not None else DATA_ROOT
-    w_root = xwire_config.resolve_wiki_root(wiki_root) if wiki_root is not None else WIKI_ROOT
+    # Preserve YAML paths.wiki_root unless CLI --wiki-root or XWIRE_WIKI_ROOT explicitly overrides it.
+    explicit_w_root = (
+        Path(wiki_root).expanduser().resolve()
+        if wiki_root is not None
+        else _EXPLICIT_WIKI_ROOT
+    )
     if profile_file:
         try:
             loaded = xwire_config.load_profile(
                 profile_file=Path(profile_file),
                 project_root=PROJECT_ROOT,
                 data_root_arg=d_root,
-                wiki_root_arg=w_root,
+                wiki_root_arg=explicit_w_root,
             )
         except xwire_config.ConfigError as exc:
             sys.exit(f"Profile config error: {exc}")
@@ -142,7 +158,7 @@ def load_runtime_profile(
             name=name,
             project_root=PROJECT_ROOT,
             data_root_arg=d_root,
-            wiki_root_arg=w_root,
+            wiki_root_arg=explicit_w_root,
         )
     except xwire_config.ConfigError as exc:
         sys.exit(
@@ -163,11 +179,10 @@ def discover_available_profiles(
     data_root: Path | None = None,
     wiki_root: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Return active profiles: uses injected PROFILES if populated, else loads profiles/*.yaml."""
-    if PROFILES:
-        return PROFILES
+    """Return all known profiles (in-memory overrides + any profiles/*.yaml on disk)."""
+    discovered: dict[str, dict[str, Any]] = dict(PROFILES)
     d_root = data_root or DATA_ROOT
-    w_root = wiki_root or WIKI_ROOT
+    explicit_w_root = wiki_root if wiki_root is not None else _EXPLICIT_WIKI_ROOT
     profiles_dir = PROJECT_ROOT / "profiles"
     if profiles_dir.exists():
         for yml in sorted(profiles_dir.glob("*.yaml")):
@@ -178,13 +193,14 @@ def discover_available_profiles(
                     profile_file=yml,
                     project_root=PROJECT_ROOT,
                     data_root_arg=d_root,
-                    wiki_root_arg=w_root,
+                    wiki_root_arg=explicit_w_root,
                 )
                 cfg = xwire_config.to_xurl_profile_dict(loaded)
-                PROFILES[cfg["name"]] = cfg
+                if cfg["name"] not in discovered:
+                    discovered[cfg["name"]] = cfg
             except xwire_config.ConfigError:
                 continue
-    return PROFILES
+    return discovered
 STATUS_URL_RE = re.compile(
     r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/([0-9]+)"
 )
@@ -1836,33 +1852,102 @@ def collect_authors_from_local_packs(
     *,
     strict_extra: bool = False,
     data_root: Path | None = None,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, str]]:
-    """Collect free `author_id -> username` mappings from DATA_ROOT/grok-packs, optional wiki packs, and extra files."""
+    """Collect free `author_id -> username` mappings from profile grok-packs, read-only legacy fallback, and extra files."""
     collected: dict[str, dict[str, str]] = {}
     now_iso = dt.datetime.now(TZ_BJ).isoformat(timespec="seconds")
-    pack_files: list[tuple[Path, bool]] = []
     scan_data_root = data_root if data_root is not None else DATA_ROOT
-    if scan_data_root is not None:
-        for rel in ("grok-packs/crypto", "grok-packs/ai"):
-            d = scan_data_root / rel
-            if d.exists():
-                for p in sorted(d.glob("*.json")):
-                    pack_files.append((p, False))
-    if wiki_root is not None:
-        for rel in ("tmp/grok-crypto", "tmp/grok-ai"):
-            d = wiki_root / rel
-            if d.exists():
-                for p in sorted(d.glob("*.json")):
-                    pack_files.append((p, False))
-    for ef in extra_files or []:
-        pack_files.append((ef, strict_extra))
 
-    for p, is_strict in pack_files:
+    dir_pairs: list[tuple[Path | None, Path | None]] = []
+    if wiki_root is None and data_root is None and profile is None:
+        # Caller explicitly disabled default pack scanning (e.g. --no-default-packs)
+        pass
+    elif profile is not None:
+        if wiki_root is not None:
+            pname = str(profile.get("name") or "")
+            new_d = (
+                Path(profile["grok_pack_dir"])
+                if profile.get("grok_pack_dir")
+                else (scan_data_root / "grok-packs" / pname if (scan_data_root is not None and pname) else None)
+            )
+            leg_d = (
+                Path(profile["legacy_grok_pack_dir"])
+                if profile.get("legacy_grok_pack_dir")
+                else (wiki_root / f"tmp/grok-{pname}" if pname else None)
+            )
+            dir_pairs.append((new_d, leg_d))
+    else:
+        profs = discover_available_profiles(data_root=scan_data_root, wiki_root=wiki_root)
+        if profs:
+            for cfg in profs.values():
+                pname = str(cfg.get("name") or "")
+                new_d = (
+                    Path(cfg["grok_pack_dir"])
+                    if cfg.get("grok_pack_dir")
+                    else (scan_data_root / "grok-packs" / pname if (scan_data_root is not None and pname) else None)
+                )
+                leg_d = (
+                    Path(cfg["legacy_grok_pack_dir"])
+                    if cfg.get("legacy_grok_pack_dir")
+                    else (wiki_root / f"tmp/grok-{pname}" if (wiki_root is not None and pname) else None)
+                )
+                dir_pairs.append((new_d, leg_d if wiki_root is not None else None))
+        else:
+            if scan_data_root is not None:
+                for rel_new, rel_old in (("grok-packs/crypto", "tmp/grok-crypto"), ("grok-packs/ai", "tmp/grok-ai")):
+                    dir_pairs.append((scan_data_root / rel_new, (wiki_root / rel_old) if wiki_root is not None else None))
+            elif wiki_root is not None:
+                for rel_old in ("tmp/grok-crypto", "tmp/grok-ai"):
+                    dir_pairs.append((None, wiki_root / rel_old))
+
+    # 1. Scan new DATA_ROOT packs first; record filenames so legacy packs only fill missing batches.
+    seen_new_dirs: set[Path] = set()
+    new_batches_by_pair: list[tuple[Path | None, set[str]]] = []
+    for new_d, leg_d in dir_pairs:
+        batch_names: set[str] = set()
+        if new_d is not None and new_d.exists():
+            r_new = new_d.resolve()
+            if r_new not in seen_new_dirs:
+                seen_new_dirs.add(r_new)
+                for p in sorted(new_d.glob("*.json")):
+                    batch_names.add(p.name)
+                    try:
+                        obj = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    _extract_authors_from_json_obj(obj, collected, now_iso)
+        new_batches_by_pair.append((leg_d, batch_names))
+
+    # 2. Read-only legacy fallback: only for batches absent in new dir, and never overwrite new-pack authors.
+    seen_leg_dirs: set[Path] = set()
+    for leg_d, new_batch_names in new_batches_by_pair:
+        if leg_d is None or not leg_d.exists():
+            continue
+        r_leg = leg_d.resolve()
+        if r_leg in seen_leg_dirs:
+            continue
+        seen_leg_dirs.add(r_leg)
+        for p in sorted(leg_d.glob("*.json")):
+            if p.name in new_batch_names:
+                continue
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            leg_tmp: dict[str, dict[str, str]] = {}
+            _extract_authors_from_json_obj(obj, leg_tmp, now_iso)
+            for aid, entry in leg_tmp.items():
+                if aid not in collected:
+                    collected[aid] = entry
+
+    # 3. Explicit --from-file extras
+    for ef in extra_files or []:
         try:
-            obj = json.loads(p.read_text(encoding="utf-8"))
+            obj = json.loads(ef.read_text(encoding="utf-8"))
         except Exception as exc:
-            if is_strict:
-                sys.exit(f"Failed to read author seed file {p}: {exc}")
+            if strict_extra:
+                sys.exit(f"Failed to read author seed file {ef}: {exc}")
             continue
         _extract_authors_from_json_obj(obj, collected, now_iso)
     return collected
@@ -1882,36 +1967,50 @@ def _ledger_day(entries, day, *, carry_pending=False):
             yield row
 
 
+def _discover_budget_roots(ledger_path: Path, current_data_root: Path) -> set[Path]:
+    """Discover all profile work_roots independent of in-memory PROFILES cache."""
+    active_profiles = discover_available_profiles(data_root=current_data_root)
+    roots: set[Path] = {cfg["work_root"].resolve() for cfg in active_profiles.values()}
+    if current_data_root.is_dir():
+        for ledger_file in current_data_root.glob("*/*/cost_ledger.jsonl"):
+            roots.add(ledger_file.resolve().parent.parent)
+        for child in current_data_root.iterdir():
+            if child.is_dir() and child.name.endswith("-daily-xurl"):
+                roots.add(child.resolve())
+    return roots
+
+
 def _check_app_budget(path, app, day, amount):
     value = os.getenv("XURL_APP_UTC_BUDGET_USD", "").strip()
-    if not value:
-        return
-    limit = _validate_finite_nonneg(float(value)) if re.fullmatch(r"(?:\d+\.?\d*|\.\d+)", value) else None
-    if limit is None:
-        sys.exit("Invalid XURL_APP_UTC_BUDGET_USD. Expected a nonnegative USD amount.")
-    active_profiles = discover_available_profiles()
-    roots = {cfg["work_root"].resolve() for cfg in active_profiles.values()}
-    if not app or app == "default" or path.resolve().parent.parent not in roots or path.name != "cost_ledger.jsonl":
-        sys.exit("Shared cap requires an explicit app and a standard profile output directory")
-    if not _IN_SELF_TEST and os.getenv("XWIRE_SKIP_BILLING_REGISTRY_TEST") != "1":
-        resolved_path = path.resolve()
-        current_data_root = (
-            DATA_ROOT.resolve()
-            if resolved_path.is_relative_to(DATA_ROOT.resolve())
-            else resolved_path.parent.parent.parent
-        )
+    resolved_path = path.resolve()
+    current_data_root = (
+        DATA_ROOT.resolve()
+        if resolved_path.is_relative_to(DATA_ROOT.resolve())
+        else resolved_path.parent.parent.parent
+    )
+    # Fail-Closed billing root verification: even when XURL_APP_UTC_BUDGET_USD is unset,
+    # a registered app MUST NOT run under a different DATA_ROOT.
+    if not _IN_SELF_TEST and app and app != "default":
         try:
             xwire_config.verify_billing_root(
                 app,
                 current_data_root,
                 project_root=PROJECT_ROOT,
-                require_registered=True,
+                require_registered=bool(value),
             )
         except xwire_config.ConfigError as exc:
             sys.exit(
                 f"Billing root registry check failed: {exc}. "
                 f"Run `python3 scripts/xurl_daily.py register-billing-root --app {app} --data-root {current_data_root}` first."
             )
+    if not value:
+        return
+    limit = _validate_finite_nonneg(float(value)) if re.fullmatch(r"(?:\d+\.?\d*|\.\d+)", value) else None
+    if limit is None:
+        sys.exit("Invalid XURL_APP_UTC_BUDGET_USD. Expected a nonnegative USD amount.")
+    roots = _discover_budget_roots(resolved_path, current_data_root)
+    if not app or app == "default" or resolved_path.parent.parent not in roots or resolved_path.name != "cost_ledger.jsonl":
+        sys.exit("Shared cap requires an explicit app and a standard profile output directory")
     entries = []
     seen = set()
     for root in roots:
@@ -1974,8 +2073,10 @@ def _serialize_ledger_write(method):
                 except xurl_credits.CreditsTransportError as exc:
                     raise PreflightBlockedError(sanitize_error_text(str(exc))) from exc
                 check_start()
-        if not os.getenv("XURL_APP_UTC_BUDGET_USD") and not any(
-            self.path.resolve().parent.parent == cfg["work_root"].resolve() for cfg in PROFILES.values()
+        resolved_p = self.path.resolve()
+        in_data_root = resolved_p.is_relative_to(DATA_ROOT.resolve())
+        if not os.getenv("XURL_APP_UTC_BUDGET_USD") and not in_data_root and not any(
+            resolved_p.parent.parent == cfg["work_root"].resolve() for cfg in PROFILES.values()
         ):
             return method(self, **kwargs)
         lock = DEFAULT_SHARED_CACHE.parent / ".ledger.lock"
@@ -2212,6 +2313,46 @@ def load_author_cache(cache_path: Path) -> dict[str, dict[str, str]]:
     return _read_cache_unlocked(cache_path)
 
 
+def _parse_author_updated_at(raw: Any) -> dt.datetime | None:
+    """Parse an author_cache updated_at ISO-8601 timestamp into UTC datetime, or None."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _decide_author_merge(
+    old_entry: dict[str, Any], new_entry: dict[str, Any]
+) -> tuple[str, bool]:
+    """Decide merge action ('upgrade' | 'update' | 'keep') and username conflict flag.
+
+    Precedence: higher source rank always wins; on equal rank across ALL sources,
+    only a strictly newer parsed UTC updated_at wins (same/older/unparseable keeps existing).
+    """
+    old_rank = author_source_rank(old_entry)
+    new_rank = author_source_rank(new_entry)
+    old_user = str(old_entry.get("username") or "")
+    new_user = str(new_entry.get("username") or "")
+    is_conflict = bool(old_user and new_user and old_user.lower() != new_user.lower())
+    if new_rank > old_rank:
+        return "upgrade", is_conflict
+    if new_rank < old_rank:
+        return "keep", is_conflict
+    old_ts = _parse_author_updated_at(old_entry.get("updated_at"))
+    new_ts = _parse_author_updated_at(new_entry.get("updated_at"))
+    if new_ts is not None and (old_ts is None or new_ts > old_ts):
+        return "update", is_conflict
+    return "keep", is_conflict
+
+
 def merge_author_cache_with_stats(
     cache_path: Path, updates: dict[str, dict[str, str]]
 ) -> tuple[dict[str, dict[str, str]], dict[str, int]]:
@@ -2239,46 +2380,46 @@ def merge_author_cache_with_stats(
                 ):
                     stats["skipped_invalid"] += 1
                     continue
+                raw_ts = raw_entry.get("updated_at")
+                # Preserve explicit empty updated_at (e.g. from legacy migration) so it cannot
+                # fabricate a 'now' timestamp and overwrite a real timestamped entry.
+                ts_val = str(raw_ts) if "updated_at" in raw_entry and raw_ts is not None else now_iso
                 entry = {
                     "username": str(raw_entry["username"]),
                     "name": str(raw_entry.get("name") or ""),
                     "source": str(raw_entry.get("source") or "grok_pack"),
-                    "updated_at": str(raw_entry.get("updated_at") or now_iso),
+                    "updated_at": ts_val,
                 }
-                new_rank = author_source_rank(entry)
                 old_entry = merged.get(aid)
                 if old_entry is None:
+                    if not entry["updated_at"]:
+                        entry["updated_at"] = now_iso
                     merged[aid] = entry
                     stats["added"] += 1
                     changed = True
                     continue
-                old_rank = author_source_rank(old_entry)
-                old_user = str(old_entry.get("username") or "")
-                if new_rank > old_rank:
-                    if old_user and old_user.lower() != entry["username"].lower():
-                        stats["conflicts"] += 1
+                action, is_conflict = _decide_author_merge(old_entry, entry)
+                if is_conflict:
+                    stats["conflicts"] += 1
+                if action == "upgrade":
                     if not entry["name"] and old_entry.get("name"):
                         entry["name"] = str(old_entry["name"])
+                    if not entry["updated_at"]:
+                        entry["updated_at"] = now_iso
                     merged[aid] = entry
                     stats["upgraded"] += 1
                     changed = True
-                elif (
-                    new_rank == old_rank
-                    and new_rank == AUTHOR_SOURCE_RANK["users_api"]
-                ):
-                    if old_user and old_user.lower() != entry["username"].lower():
-                        stats["conflicts"] += 1
-                    if old_entry.get("username") != entry["username"] or (
-                        entry["name"] and old_entry.get("name") != entry["name"]
+                elif action == "update":
+                    if not entry["name"] and old_entry.get("name"):
+                        entry["name"] = str(old_entry["name"])
+                    if (
+                        old_entry.get("username") != entry["username"]
+                        or old_entry.get("name") != entry["name"]
+                        or old_entry.get("updated_at") != entry["updated_at"]
                     ):
-                        if not entry["name"] and old_entry.get("name"):
-                            entry["name"] = str(old_entry["name"])
                         merged[aid] = entry
                         stats["updated"] += 1
                         changed = True
-                else:
-                    if old_user and old_user.lower() != entry["username"].lower():
-                        stats["conflicts"] += 1
             if changed or not cache_path.exists():
                 atomic_write_text(
                     cache_path,
@@ -2301,11 +2442,12 @@ def save_author_cache(cache_path: Path, cache: dict[str, dict[str, str]]) -> Non
 
 
 def maybe_seed_local_authors(
-    cache_path: Path, *, enabled: bool = True
+    cache_path: Path, *, enabled: bool = True, profile: dict[str, Any] | None = None
 ) -> dict[str, dict[str, str]]:
     if not enabled:
         return load_author_cache(cache_path)
-    seed_updates = collect_authors_from_local_packs(WIKI_ROOT)
+    wiki_root = Path(profile["wiki_root"]) if (profile and profile.get("wiki_root")) else WIKI_ROOT
+    seed_updates = collect_authors_from_local_packs(wiki_root, profile=profile)
     if seed_updates:
         cache, _ = merge_author_cache_with_stats(cache_path, seed_updates)
         return cache
@@ -3199,10 +3341,12 @@ def resolve_paths(
 def cmd_seed_authors(profile: dict[str, Any], args: argparse.Namespace) -> None:
     cache_path = Path(args.cache_file) if args.cache_file else DEFAULT_SHARED_CACHE
     extra_files = [Path(p) for p in (args.from_file or [])]
+    wiki_root = Path(profile["wiki_root"]) if profile.get("wiki_root") else WIKI_ROOT
     updates = collect_authors_from_local_packs(
-        None if args.no_default_packs else WIKI_ROOT,
+        None if args.no_default_packs else wiki_root,
         extra_files=extra_files,
         strict_extra=True,
+        profile=profile,
     )
     merged, stats = merge_author_cache_with_stats(cache_path, updates)
     print(
@@ -3336,6 +3480,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
     list_backend = getattr(args, "list_backend", None) or "xurl"
     fx_roster_path: Path | None = None
     fx_roster_handles: list[str] = []
+    fx_roster_sha256: str | None = None
     if list_backend == "fx-hybrid" and mode in ("full", "list-only", "bot-only"):
         raw_roster = getattr(args, "roster_file", None) or profile.get("roster_file")
         if not raw_roster:
@@ -3351,6 +3496,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             sys.exit(f"Failed to load roster for fx-hybrid: {exc}")
         if not fx_roster_handles:
             sys.exit(f"Roster file {fx_roster_path} contains 0 valid X handles.")
+        fx_roster_sha256 = hashlib.sha256(fx_roster_path.read_bytes()).hexdigest()
 
     # Anchor 7-day Recent Search limit strictly to actual request time (now_bj)
     recent_floor = (
@@ -3540,7 +3686,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         planned_tasks, has_gap = _build_planned_tasks(budget_usd, list_budget_usd)
 
         ledger = CostLedger(out_dir / "cost_ledger.jsonl", window)
-        cache = _without_fx_cache(maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local), fx)
+        cache = _without_fx_cache(maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local, profile=profile), fx)
         cache_updates: dict[str, dict[str, str]] = {}
 
         print(f"Profile     : {profile['name']} ({profile['title']})")
@@ -3830,6 +3976,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 )
 
         fx_hybrid_summary: dict[str, Any] | None = None
+        fx_group_res: dict[str, Any] | None = None
         if (
             list_backend == "fx-hybrid"
             and mode in ("full", "list-only", "bot-only")
@@ -3860,6 +4007,9 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 cache_updates.update(fx_res["authors"])
 
             fx_tweets = list(fx_res.get("tweets", []))
+            fx_contract_errors = list(fx_res.get("contract_error_handles", []))
+            fx_failed = list(fx_res.get("failed_handles", []))
+            fx_truncated = list(fx_res.get("truncated_handles", []))
             pages_dir.mkdir(parents=True, exist_ok=True)
             fx_nonce = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             fx_page_name = f"{list_prefix}_main_{fx_nonce}_fxhybrid.json"
@@ -3870,9 +4020,11 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     "result_count": len(fx_tweets),
                     "backend": "fx-hybrid",
                     "roster_count": len(fx_roster_handles),
+                    "roster_sha256": fx_roster_sha256,
                     "succeeded_handles": len(fx_res["succeeded_handles"]),
-                    "failed_handles": len(fx_res["failed_handles"]),
-                    "truncated_handles": len(fx_res["truncated_handles"]),
+                    "failed_handles": len(fx_failed),
+                    "contract_error_handles": len(fx_contract_errors),
+                    "truncated_handles": len(fx_truncated),
                     "rate_limited": bool(fx_res["rate_limited"]),
                 },
             }
@@ -3880,8 +4032,10 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             fx_page_path.write_bytes(fx_bytes)
             fx_sha = hashlib.sha256(fx_bytes).hexdigest()
 
+            # Fail-Closed: contract_error_handles (HTTP 200 with malformed/unparseable schema)
+            # MUST NOT be routed to paid X API fallback.
             fallback_handles = list(
-                dict.fromkeys(list(fx_res["failed_handles"]) + list(fx_res["truncated_handles"]))
+                dict.fromkeys(fx_failed + fx_truncated)
             )
             fallback_batches = 0
             if fallback_handles:
@@ -3907,27 +4061,33 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     )
                 planned_tasks = fb_tasks + planned_tasks
 
-            fx_status = "empty" if not fx_tweets else "complete"
-            fx_stop = (
-                f"fx_hybrid_fallback({len(fallback_handles)}_handles)"
-                if fallback_handles
-                else "fx_hybrid_complete"
-            )
+            if fx_contract_errors:
+                fx_status = "partial" if fx_tweets else "failed"
+                fx_pages = 1 if fx_tweets else 0
+                fx_stop = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
+            else:
+                fx_status = "empty" if not fx_tweets else "complete"
+                fx_pages = 1
+                fx_stop = (
+                    f"fx_hybrid_fallback({len(fallback_handles)}_handles)"
+                    if fallback_handles
+                    else "fx_hybrid_complete"
+                )
             fx_group_res = {
                 "tag": f"{list_prefix}_main",
                 "query": f"fx-hybrid:{fx_roster_path.name if fx_roster_path else 'roster'}",
                 "start_time": to_x_utc(effective_window_start),
                 "end_time": to_x_utc(cutoff),
-                "pages": 1,
+                "pages": fx_pages,
                 "page_files": [fx_page_name],
                 "page_sha256s": {fx_page_name: fx_sha},
                 "raw_count": len(fx_tweets),
                 "out_of_window_dropped": 0,
-                "malformed_count": 0,
+                "malformed_count": len(fx_contract_errors),
                 "status": fx_status,
                 "stop_reason": fx_stop,
                 "has_more_token": False,
-                "partial_errors_count": len(fx_res["failed_handles"]),
+                "partial_errors_count": 0,
                 "recorded_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "tweets": fx_tweets,
             }
@@ -3935,19 +4095,22 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             all_raw_tweets.extend(fx_tweets)
             fx_hybrid_summary = {
                 "roster_file": str(fx_roster_path.name) if fx_roster_path else None,
+                "roster_sha256": fx_roster_sha256,
                 "roster_count": len(fx_roster_handles),
                 "succeeded_handles_count": len(fx_res["succeeded_handles"]),
-                "failed_handles": list(fx_res["failed_handles"]),
-                "truncated_handles": list(fx_res["truncated_handles"]),
+                "failed_handles": fx_failed,
+                "contract_error_handles": fx_contract_errors,
+                "truncated_handles": fx_truncated,
                 "rate_limited": bool(fx_res["rate_limited"]),
                 "fallback_batches": fallback_batches,
                 "free_tweets_count": len(fx_tweets),
             }
             print(
                 f"  [{list_prefix}_main] backend=fx-hybrid handles={len(fx_roster_handles)} "
-                f"ok={len(fx_res['succeeded_handles'])} failed={len(fx_res['failed_handles'])} "
-                f"truncated={len(fx_res['truncated_handles'])} free_tweets={len(fx_tweets)} "
-                f"fallback_batches={fallback_batches} rate_limited={fx_res['rate_limited']}"
+                f"ok={len(fx_res['succeeded_handles'])} failed={len(fx_failed)} "
+                f"contract_err={len(fx_contract_errors)} truncated={len(fx_truncated)} "
+                f"free_tweets={len(fx_tweets)} fallback_batches={fallback_batches} "
+                f"rate_limited={fx_res['rate_limited']}"
             )
 
         planned_results: list[dict[str, Any]] = []
@@ -4022,22 +4185,24 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     planned_results.append(skipped_res)
                 break
 
-        succeeded_planned = [r for r in planned_results if r["pages"] > 0]
-        failed_planned = [r for r in planned_results if r["status"] == "failed"]
+        fresh_results = ([fx_group_res] if fx_group_res is not None else []) + planned_results
+        succeeded_fresh = [r for r in fresh_results if r["pages"] > 0]
+        failed_fresh = [r for r in fresh_results if r["status"] == "failed"]
         has_abort_signal = any(
             bool(r.get("uncertain_outcome"))
             or str(r.get("stop_reason", "")).startswith("preflight_blocked:")
-            for r in planned_results
+            for r in fresh_results
         )
-        degraded_planned = [
+        degraded_fresh = [
             r
-            for r in planned_results
+            for r in fresh_results
             if r["status"] in ("failed", "skipped_budget", "skipped_fatal_env", "skipped_uncertain_outcome")
             or str(r.get("stop_reason", "")).startswith("error:")
             or str(r.get("stop_reason", "")).startswith("budget_cap_reached")
             or str(r.get("stop_reason", "")).startswith("skipped_fatal_env:")
             or str(r.get("stop_reason", "")).startswith("skipped_uncertain_outcome:")
             or str(r.get("stop_reason", "")).startswith("preflight_blocked:")
+            or str(r.get("stop_reason", "")).startswith("fx_hybrid_contract_error")
             or bool(r.get("fatal_env"))
             or bool(r.get("uncertain_outcome"))
             or int(r.get("partial_errors_count", 0)) > 0
@@ -4046,7 +4211,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         degraded_reused = [
             g
             for g in group_results
-            if g not in planned_results
+            if g not in fresh_results
             and (
                 g.get("status") in ("failed", "skipped_gap")
                 or int(g.get("malformed_count", 0)) > 0
@@ -4061,11 +4226,11 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 )
             )
         ]
-        degraded_any = bool(degraded_planned or degraded_reused)
+        degraded_any = bool(degraded_fresh or degraded_reused)
 
-        # Abort without overwriting prior valid artifacts if zero planned queries executed
-        if planned_results and not succeeded_planned:
-            fail_kind = "failed" if failed_planned else "skipped_budget"
+        # Abort without overwriting prior valid artifacts if zero fresh queries executed
+        if fresh_results and not succeeded_fresh:
+            fail_kind = "failed" if failed_fresh else "skipped_budget"
             cost_summary = ledger.summarize()
             diag = {
                 "profile": profile["name"],
@@ -4230,7 +4395,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         had_list = any(g.get("tag") == main_tag and g.get("raw_count", 0) for g in prior_groups)
         full_list = any(g.get("tag") == main_tag and g.get("status") == "complete"
                         and g.get("raw_count", 0) and not g.get("has_more_token")
-                        for g in planned_results)
+                        for g in fresh_results)
         if (prev_valid_count and (degraded_any or not merged or (had_list and not full_list))) or (
             not prev_valid_count and has_abort_signal
         ):
@@ -4258,7 +4423,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         atomic_write_text(out_dir / "manifest.json", manifest_json)
         atomic_write_text(out_dir / "tweets_merged.json", merged_json)
         # Persist legacy per-group pages/{tag}_meta.json only AFTER commit succeeds (never on degraded abort)
-        for g in planned_results:
+        for g in fresh_results:
             if g.get("page_files"):
                 g_meta = {k: v for k, v in g.items() if k not in ("tweets", "fatal_env", "uncertain_outcome")}
                 atomic_write_text(
@@ -4373,7 +4538,7 @@ def cmd_query(profile: dict[str, Any], args: argparse.Namespace) -> None:
         fx.credit_run_id = getattr(window, "id", None)
         budget_usd, budget_source = resolve_daily_budget(out_dir, profile, args.budget_usd)
         ledger = CostLedger(out_dir / "cost_ledger.jsonl", window)
-        cache = _without_fx_cache(maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local), fx)
+        cache = _without_fx_cache(maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local, profile=profile), fx)
         cache_updates: dict[str, dict[str, str]] = {}
 
         # Read current manifest baseline, report_date, cutoff & explicit app if present
@@ -5206,7 +5371,7 @@ def cmd_merge(profile: dict[str, Any], args: argparse.Namespace) -> None:
             )
 
         # 5. Harvest authors, dedup & verify published snapshot superset
-        cache = maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local)
+        cache = maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local, profile=profile)
         cache_updates: dict[str, dict[str, str]] = {}
         all_raw_tweets = [tw for g in loaded_groups for tw in g["tweets"]]
         free_harvested = harvest_authors_from_tweets(
@@ -5890,7 +6055,8 @@ def cmd_summary(
     # Pure read-only in-memory cache enrichment (never writes to disk)
     effective_cache = dict(load_author_cache(cache_path))
     if not args.no_seed_local:
-        local_pack_authors = collect_authors_from_local_packs(WIKI_ROOT)
+        wiki_root = Path(profile["wiki_root"]) if profile.get("wiki_root") else WIKI_ROOT
+        local_pack_authors = collect_authors_from_local_packs(wiki_root, profile=profile)
         for aid, entry in local_pack_authors.items():
             if aid not in effective_cache:
                 effective_cache[aid] = entry
@@ -6399,6 +6565,31 @@ def _check_reuse_compatibility(
             mismatches.append(
                 f"prev_cutoff mismatch (existing={raw_ext_prev}, requested={req_prev.strftime('%Y-%m-%d %H:%M:%S')})"
             )
+    req_backend = getattr(args, "list_backend", None)
+    if req_backend is not None:
+        ext_backend = str(existing_manifest.get("list_backend") or "xurl")
+        if ext_backend != req_backend:
+            mismatches.append(
+                f"list_backend mismatch (existing={ext_backend}, requested={req_backend})"
+            )
+    req_roster_raw = getattr(args, "roster_file", None)
+    if req_roster_raw:
+        req_roster = Path(req_roster_raw)
+        if not req_roster.is_absolute():
+            req_roster = (PROJECT_ROOT / req_roster).resolve()
+        ext_fx = existing_manifest.get("fx_hybrid") or {}
+        ext_roster_name = ext_fx.get("roster_file")
+        ext_roster_sha = ext_fx.get("roster_sha256")
+        if ext_roster_name != req_roster.name:
+            mismatches.append(
+                f"roster_file mismatch (existing={ext_roster_name}, requested={req_roster.name})"
+            )
+        elif req_roster.is_file() and ext_roster_sha:
+            req_sha = hashlib.sha256(req_roster.read_bytes()).hexdigest()
+            if ext_roster_sha != req_sha:
+                mismatches.append(
+                    f"roster_sha256 mismatch (existing={str(ext_roster_sha)[:12]}, requested={req_sha[:12]})"
+                )
     if args.extra_query:
         mismatches.append("--extra-query cannot be satisfied by snapshot reuse")
     if args.group3_query:
@@ -6621,11 +6812,10 @@ def cmd_migrate_author_cache(args: argparse.Namespace) -> None:
             if prev is None:
                 combined_updates[aid] = cand
             else:
-                prev_rank = AUTHOR_SOURCE_RANK.get(prev.get("source", ""), 0)
-                cand_rank = AUTHOR_SOURCE_RANK.get(cand["source"], 0)
-                if cand_rank > prev_rank or (
-                    cand_rank == prev_rank and cand["updated_at"] > prev.get("updated_at", "")
-                ):
+                action, _ = _decide_author_merge(prev, cand)
+                if action in ("upgrade", "update"):
+                    if not cand["name"] and prev.get("name"):
+                        cand["name"] = str(prev["name"])
                     combined_updates[aid] = cand
 
         if len(doc) > 0 and valid_in_file == 0:
@@ -6964,7 +7154,7 @@ def build_parser(default_profile: str = "crypto") -> argparse.ArgumentParser:
 
     p_mig = sub.add_parser(
         "migrate-author-cache",
-        help="Safely merge legacy author_cache.json files into DATA_ROOT/shared/author_cache.json",
+        help="Safely merge legacy author_cache.json files into DATA_ROOT/xurl-daily/author_cache.json",
     )
     p_mig.add_argument(
         "--from",

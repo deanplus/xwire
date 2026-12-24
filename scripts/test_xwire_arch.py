@@ -13,13 +13,16 @@ Covers:
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import copy
 import datetime as dt
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -558,6 +561,439 @@ class TestStageCFxHybrid(unittest.TestCase):
             self.assertEqual(manifest_fb["fx_hybrid"]["fallback_batches"], 1)
             self.assertEqual(manifest_fb["fx_hybrid"]["failed_handles"], ["charlie"])
             self.assertEqual(manifest_fb["fx_hybrid"]["truncated_handles"], ["bob"])
+
+
+class TestRound1ReviewFixes(unittest.TestCase):
+    """Regression tests for all 6 Round-1 review blockers + 2 code optimizations."""
+
+    def test_blocker1_cross_profile_budget_unregistered_unset_and_no_bypass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            other_root = root / "other_data"
+            data_root.mkdir()
+            other_root.mkdir()
+
+            # Register app 'prod' to data_root
+            xwire_config.register_billing_root("prod", data_root, project_root=root)
+
+            # 1) Even when XURL_APP_UTC_BUDGET_USD is unset, mismatched data_root must fail closed
+            #    AND XWIRE_SKIP_BILLING_REGISTRY_TEST=1 must have zero effect.
+            other_ledger_path = other_root / "ai-daily-xurl" / "2026-12-24" / "cost_ledger.jsonl"
+            other_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(xurl_daily, "PROJECT_ROOT", root), \
+                    mock.patch.object(xurl_daily, "DATA_ROOT", other_root), \
+                    mock.patch.dict(
+                        os.environ,
+                        {"XURL_APP_UTC_BUDGET_USD": "", "XWIRE_SKIP_BILLING_REGISTRY_TEST": "1"},
+                    ):
+                lg_bad = xurl_daily.CostLedger(other_ledger_path)
+                with self.assertRaises(SystemExit) as cm_bad:
+                    lg_bad.reserve(tag="t", endpoint="/2/users", query=None, reserved_usd=0.01, app="prod")
+                self.assertIn("Billing root registry", str(cm_bad.exception))
+
+            # 2) Cross-profile aggregation even when PROFILES only holds 'ai' in memory
+            #    while 'crypto' ledger lives on disk under data_root.
+            crypto_ledger_path = data_root / "crypto-daily-xurl" / "2026-12-24" / "cost_ledger.jsonl"
+            crypto_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(xurl_daily, "PROJECT_ROOT", root), \
+                    mock.patch.object(xurl_daily, "DATA_ROOT", data_root), \
+                    mock.patch.dict(os.environ, {"XURL_APP_UTC_BUDGET_USD": ""}):
+                xurl_daily.CostLedger(crypto_ledger_path).record(
+                    tag="bot_main",
+                    endpoint="/2/tweets/search/recent",
+                    query="list:123",
+                    post_ids=[str(i) for i in range(1, 21)],  # 20 * 0.005 = $0.10
+                    user_ids=[],
+                    app="prod",
+                )
+            ai_ledger_path = data_root / "ai-daily-xurl" / "2026-12-24" / "cost_ledger.jsonl"
+            ai_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+            orig_profiles = dict(xurl_daily.PROFILES)
+            try:
+                xurl_daily.use_fixture_profiles(data_root=data_root, wiki_root=root)
+                xurl_daily.PROFILES.pop("crypto", None)  # Only 'ai' loaded in memory!
+                with mock.patch.object(xurl_daily, "PROJECT_ROOT", root), \
+                        mock.patch.object(xurl_daily, "DATA_ROOT", data_root), \
+                        mock.patch.object(
+                            xurl_daily, "DEFAULT_SHARED_CACHE", data_root / "xurl-daily" / "author_cache.json"
+                        ), \
+                        mock.patch.dict(os.environ, {"XURL_APP_UTC_BUDGET_USD": "0.10"}):
+                    lg_ai = xurl_daily.CostLedger(ai_ledger_path)
+                    with self.assertRaises(xurl_daily.SharedBudgetCapError) as cm_cap:
+                        lg_ai.reserve(tag="t", endpoint="/2/users", query=None, reserved_usd=0.01, app="prod")
+                    self.assertIn("cap reached", str(cm_cap.exception))
+            finally:
+                xurl_daily.PROFILES.clear()
+                xurl_daily.PROFILES.update(orig_profiles)
+
+    def test_blocker2_fx_hybrid_clean_rerun_and_fallback_failure_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = root / "roster.json"
+            roster.write_text(json.dumps({"handles": ["alice", "bob"]}), encoding="utf-8")
+            out_dir = root / "out"
+            now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
+
+            def _run_fetch(fx_res, xurl_side_effect=None, cutoff="2026-12-23 08:00:00", prev_cutoff="2026-12-22 08:00:00"):
+                with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "shared.json"), \
+                        mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                        mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                        mock.patch.object(
+                            xurl_credits,
+                            "probe",
+                            return_value={
+                                "at": xurl_credits._utc(),
+                                "total_balance": "20.00",
+                                "prepaid_balance": "20.00",
+                                "free_balance": "0.00",
+                            },
+                        ), \
+                        mock.patch.object(xurl_fx, "fetch_handle_timelines", return_value=fx_res), \
+                        mock.patch.object(
+                            xurl_daily,
+                            "_call_xurl",
+                            side_effect=xurl_side_effect or AssertionError("unexpected paid X call"),
+                        ), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    xurl_daily.main([
+                        "--profile", "crypto", "fetch",
+                        "--mode", "list-only",
+                        "--list-backend", "fx-hybrid",
+                        "--roster-file", str(roster),
+                        "--cutoff", cutoff,
+                        "--prev-cutoff", prev_cutoff,
+                        "--app", "demo",
+                        "--out-dir", str(out_dir),
+                        "--cache-file", str(root / "c.json"),
+                        "--no-seed-local",
+                        "--no-fx",
+                        "--resolve-authors", "none",
+                    ])
+
+            fx_clean_1 = {
+                "tweets": [{"id": "60001", "text": "t1", "created_at": "2026-12-22T12:00:00Z", "author_id": "101"}],
+                "authors": {},
+                "succeeded_handles": ["alice", "bob"],
+                "failed_handles": [],
+                "contract_error_handles": [],
+                "truncated_handles": [],
+                "rate_limited": False,
+                "errors": {},
+            }
+            _run_fetch(fx_clean_1, cutoff="2026-12-23 08:00:00", prev_cutoff="2026-12-22 08:00:00")
+            m1 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m1["run_status"], "complete")
+
+            # Clean all-free rerun must publish normally (NOT degraded_rerun)
+            fx_clean_2 = {
+                "tweets": [
+                    {"id": "60001", "text": "t1", "created_at": "2026-12-22T12:00:00Z", "author_id": "101"},
+                    {"id": "60002", "text": "t2", "created_at": "2026-12-22T13:00:00Z", "author_id": "102"},
+                ],
+                "authors": {},
+                "succeeded_handles": ["alice", "bob"],
+                "failed_handles": [],
+                "contract_error_handles": [],
+                "truncated_handles": [],
+                "rate_limited": False,
+                "errors": {},
+            }
+            _run_fetch(fx_clean_2, cutoff="2026-12-23 08:01:00", prev_cutoff="2026-12-22 08:01:00")
+            m2 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(m2["run_status"], "complete")
+            self.assertEqual(m2["merged_unique_tweets"], 2)
+            self.assertIsNotNone(m2["fx_hybrid"]["roster_sha256"])
+
+            # Paid fallback failure after free tweets obtained: must NOT abort as zero queries;
+            # must protect prior manifest AND preserve new free tweets in *.partial.json.
+            fx_with_fb = {
+                "tweets": [{"id": "60003", "text": "t3", "created_at": "2026-12-22T14:00:00Z", "author_id": "101"}],
+                "authors": {},
+                "succeeded_handles": ["alice"],
+                "failed_handles": ["bob"],
+                "contract_error_handles": [],
+                "truncated_handles": [],
+                "rate_limited": False,
+                "errors": {"bob": "http_500"},
+            }
+            with self.assertRaises(SystemExit) as cm:
+                _run_fetch(
+                    fx_with_fb,
+                    xurl_side_effect=RuntimeError("HTTP 429 rate limited"),
+                    cutoff="2026-12-23 08:02:00",
+                    prev_cutoff="2026-12-22 08:02:00",
+                )
+            self.assertEqual(cm.exception.code, 1)
+            # Prior published manifest untouched
+            self.assertEqual(json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))["merged_unique_tweets"], 2)
+            # New free tweets preserved in tweets_merged.partial.json
+            partial_tweets = json.loads((out_dir / "tweets_merged.partial.json").read_text(encoding="utf-8"))
+            self.assertEqual([t["id"] for t in partial_tweets], ["60003"])
+            self.assertFalse((out_dir / "last_failed_run.json").exists())
+
+    def test_blocker3_fx_contract_error_fail_closed_no_paid_fallback(self) -> None:
+        start_dt = dt.datetime(2026, 12, 22, 8, 0, tzinfo=xurl_daily.TZ_BJ)
+        end_dt = dt.datetime(2026, 12, 23, 8, 0, tzinfo=xurl_daily.TZ_BJ)
+        bad_payload = {
+            "tweets": [
+                {"id": "70001", "text": "broken date", "created_at": "NOT-A-VALID-DATE", "author": {"id": "1", "screen_name": "alice"}}
+            ]
+        }
+        with self.assertRaises(ValueError) as cm:
+            xurl_fx.parse_handle_timeline(bad_payload, handle="alice", start_dt=start_dt, end_dt=end_dt)
+        self.assertIn("contract_malformed_items", str(cm.exception))
+
+        # fetch_handle_timelines must place alice in contract_error_handles, NOT failed_handles
+        res = xurl_fx.fetch_handle_timelines(
+            ["alice"],
+            start_dt=start_dt,
+            end_dt=end_dt,
+            max_workers=1,
+            request_fn=lambda *a, **kw: (bad_payload, None),
+        )
+        self.assertEqual(res["contract_error_handles"], ["alice"])
+        self.assertEqual(res["failed_handles"], [])
+        self.assertEqual(res["succeeded_handles"], [])
+
+        # cmd_fetch must NOT route contract_error_handles to paid X API fallback
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            roster = root / "roster.json"
+            roster.write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+            out_dir = root / "out"
+            now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "shared.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(
+                        xurl_credits,
+                        "probe",
+                        return_value={"at": xurl_credits._utc(), "total_balance": "20.00", "prepaid_balance": "20.00", "free_balance": "0.00"},
+                    ), \
+                    mock.patch.object(xurl_fx, "fetch_handle_timelines", return_value=res), \
+                    mock.patch.object(xurl_daily, "_call_xurl", side_effect=AssertionError("contract error must not trigger paid fallback")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as exit_cm:
+                    xurl_daily.main([
+                        "--profile", "crypto", "fetch",
+                        "--mode", "list-only",
+                        "--list-backend", "fx-hybrid",
+                        "--roster-file", str(roster),
+                        "--cutoff", "2026-12-23 08:00:00",
+                        "--prev-cutoff", "2026-12-22 08:00:00",
+                        "--app", "demo",
+                        "--out-dir", str(out_dir),
+                        "--cache-file", str(root / "c.json"),
+                        "--no-seed-local",
+                        "--no-fx",
+                        "--resolve-authors", "none",
+                    ])
+            self.assertEqual(exit_cm.exception.code, 1)
+            self.assertTrue((out_dir / "last_failed_run.json").exists())
+
+    def test_blocker4_author_cache_merge_strict_utc_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "author_cache.json"
+            xurl_daily.merge_author_cache_with_stats(
+                cache_path,
+                {
+                    "1001": {
+                        "username": "NewerOfficial",
+                        "name": "New",
+                        "source": "users_api",
+                        "updated_at": "2026-12-24T08:00:00+08:00",
+                    },
+                    "1002": {
+                        "username": "OlderGrok",
+                        "name": "OldG",
+                        "source": "grok_pack",
+                        "updated_at": "2026-12-20T08:00:00+08:00",
+                    },
+                },
+            )
+            merged, stats = xurl_daily.merge_author_cache_with_stats(
+                cache_path,
+                {
+                    # Older users_api MUST NOT overwrite newer users_api
+                    "1001": {
+                        "username": "OlderOfficial",
+                        "name": "Old",
+                        "source": "users_api",
+                        "updated_at": "2026-12-20T08:00:00+08:00",
+                    },
+                    # Newer same-rank grok_pack MUST update older grok_pack
+                    "1002": {
+                        "username": "NewerGrok",
+                        "name": "NewG",
+                        "source": "grok_pack",
+                        "updated_at": "2026-12-24T08:00:00+08:00",
+                    },
+                },
+            )
+            self.assertEqual(merged["1001"]["username"], "NewerOfficial")
+            self.assertEqual(merged["1002"]["username"], "NewerGrok")
+            self.assertEqual(stats["updated"], 1)
+            self.assertEqual(stats["conflicts"], 2)
+
+    def test_blocker5_box_preflight_rejects_bad_sha_and_missing_roster(self) -> None:
+        import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "rosters").mkdir()
+            (root / "profiles").mkdir()
+            (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw["profile"] = "demo"
+            raw["paths"]["roster_file"] = "rosters/demo.json"
+            raw["grok_box"]["runtime_deps"][0]["expected_sha256"] = "0" * 64
+            profile_yml = root / "profiles" / "demo.yaml"
+            profile_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            # render_profile must reject mismatched declared_sha256
+            loaded_bad = xwire_config.load_profile(profile_file=profile_yml, project_root=root)
+            with self.assertRaises(render_prompt.RenderError):
+                render_prompt.render_profile(loaded_bad, project_root=root, out_dir=root / "build")
+
+            # Fix sha256 -> render succeeds, then verify preflight & missing roster rejection
+            dep_src = root / raw["grok_box"]["runtime_deps"][0]["source_in_repo"]
+            real_sha = hashlib.sha256(dep_src.read_bytes()).hexdigest()
+            raw["grok_box"]["runtime_deps"][0]["expected_sha256"] = real_sha
+            profile_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            loaded_ok = xwire_config.load_profile(profile_file=profile_yml, project_root=root)
+            res = render_prompt.render_profile(loaded_ok, project_root=root, out_dir=root / "build")
+            manifest = res["manifest"]
+
+            # Build a mock box filesystem matching box_target_path
+            box_fs = root / "box_fs"
+            def _box_path(bp: str) -> Path:
+                return box_fs / bp.lstrip("/")
+            def _box_resolver(bp: str) -> bytes | None:
+                p = _box_path(bp)
+                return p.read_bytes() if p.is_file() else None
+            prompt_box_dst = _box_path(manifest["prompt"]["box_target_path"])
+            prompt_box_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(res["prompt_path"], prompt_box_dst)
+            for dep in manifest["runtime_deps"]:
+                dst = _box_path(dep["box_target_path"])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / dep["source_in_repo"], dst)
+            self.assertTrue(render_prompt.verify_box_preflight(manifest, box_file_resolver=_box_resolver)["ok"])
+
+            # Missing roster (exists=False / sha256=None) must fail preflight
+            manifest_missing_roster = copy.deepcopy(manifest)
+            manifest_missing_roster["roster"]["exists"] = False
+            manifest_missing_roster["roster"]["sha256"] = None
+            pf = render_prompt.verify_box_preflight(manifest_missing_roster, box_file_resolver=_box_resolver)
+            self.assertFalse(pf["ok"])
+            self.assertTrue(any("roster" in e.lower() for e in pf["blocking_errors"]))
+
+            # Bad declared_sha256 on required dep in manifest must fail preflight
+            manifest_bad_dep = copy.deepcopy(manifest)
+            manifest_bad_dep["runtime_deps"][0]["declared_sha256"] = "0" * 64
+            pf2 = render_prompt.verify_box_preflight(manifest_bad_dep, box_file_resolver=_box_resolver)
+            self.assertFalse(pf2["ok"])
+            self.assertTrue(any("declared SHA-256 mismatch" in e for e in pf2["blocking_errors"]))
+
+    def test_blocker6_and_opt1_opt2_wiki_root_packs_fingerprint_and_reuse(self) -> None:
+        import yaml
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            yaml_wiki = root / "yaml_wiki"
+            yaml_wiki.mkdir()
+            data_root = root / "data"
+            data_root.mkdir()
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "rosters").mkdir()
+            (root / "profiles").mkdir()
+            (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw["profile"] = "demo"
+            raw["paths"]["wiki_root"] = str(yaml_wiki)
+            raw["paths"]["roster_file"] = "rosters/demo.json"
+            raw["paths"]["grok_pack_subdir"] = "grok-packs/demo"
+            raw["paths"]["legacy_grok_pack_subdir"] = "tmp/grok-demo"
+            profile_yml = root / "profiles" / "demo.yaml"
+            profile_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            orig_profiles = dict(xurl_daily.PROFILES)
+            try:
+                xurl_daily.PROFILES.clear()
+                with mock.patch.object(xurl_daily, "PROJECT_ROOT", root), \
+                        mock.patch.object(xurl_daily, "DATA_ROOT", data_root), \
+                        mock.patch.object(xurl_daily, "_EXPLICIT_WIKI_ROOT", None):
+                    cfg = xurl_daily.load_runtime_profile("demo")
+                self.assertEqual(Path(cfg["wiki_root"]), yaml_wiki.resolve())
+
+                # New pack takes precedence over legacy pack (same batch name + same author_id)
+                new_pack = Path(cfg["grok_pack_dir"])
+                leg_pack = Path(cfg["legacy_grok_pack_dir"])
+                new_pack.mkdir(parents=True, exist_ok=True)
+                leg_pack.mkdir(parents=True, exist_ok=True)
+                (new_pack / "2026-12-24.json").write_text(
+                    json.dumps({"tweets": [{"author_id": "9001", "username": "NewUser"}]}),
+                    encoding="utf-8",
+                )
+                (leg_pack / "2026-12-24.json").write_text(
+                    json.dumps({"tweets": [{"author_id": "9001", "username": "LegacyStale"}]}),
+                    encoding="utf-8",
+                )
+                (leg_pack / "2026-12-23.json").write_text(
+                    json.dumps({"tweets": [{"author_id": "9002", "username": "LegacyOnly"}]}),
+                    encoding="utf-8",
+                )
+                authors = xurl_daily.collect_authors_from_local_packs(Path(cfg["wiki_root"]), profile=cfg)
+                self.assertEqual(authors["9001"]["username"], "NewUser")
+                self.assertEqual(authors["9002"]["username"], "LegacyOnly")
+            finally:
+                xurl_daily.PROFILES.clear()
+                xurl_daily.PROFILES.update(orig_profiles)
+
+            # Opt 1: fingerprint independent of checkout path
+            root_b = root / "checkout_b"
+            shutil.copytree(root / "templates", root_b / "templates")
+            shutil.copytree(root / "rosters", root_b / "rosters")
+            shutil.copytree(root / "box_tools", root_b / "box_tools")
+            shutil.copytree(root / "profiles", root_b / "profiles")
+            p1 = xwire_config.load_profile(profile_file=root / "profiles" / "demo.yaml", project_root=root)
+            p2 = xwire_config.load_profile(profile_file=root_b / "profiles" / "demo.yaml", project_root=root_b)
+            r1 = render_prompt.render_profile(p1, project_root=root, out_dir=root / "build")
+            r2 = render_prompt.render_profile(p2, project_root=root_b, out_dir=root_b / "build")
+            self.assertEqual(r1["manifest"]["source_sha256"], r2["manifest"]["source_sha256"])
+
+            # Opt 2: _check_reuse_compatibility rejects mismatched list_backend & roster_file
+            existing_manifest = {
+                "cutoff_bj": "2026-12-23T08:00:00+08:00",
+                "mode": "list-only",
+                "list_backend": "fx-hybrid",
+                "fx_hybrid": {
+                    "roster_file": "demo.json",
+                    "roster_sha256": hashlib.sha256((root / "rosters" / "demo.json").read_bytes()).hexdigest(),
+                },
+            }
+            ns_bad_backend = argparse.Namespace(
+                cutoff=None, mode=None, prev_cutoff=None, extra_query=None, group3_query=None,
+                list_backend="xurl", roster_file=None,
+            )
+            with self.assertRaises(SystemExit) as cm1:
+                xurl_daily._check_reuse_compatibility(existing_manifest, ns_bad_backend, None, None)
+            self.assertIn("list_backend mismatch", str(cm1.exception))
+
+            other_roster = root / "rosters" / "other.json"
+            other_roster.write_text(json.dumps({"handles": ["bob"]}), encoding="utf-8")
+            ns_bad_roster = argparse.Namespace(
+                cutoff=None, mode=None, prev_cutoff=None, extra_query=None, group3_query=None,
+                list_backend="fx-hybrid", roster_file=str(other_roster),
+            )
+            with self.assertRaises(SystemExit) as cm2:
+                xurl_daily._check_reuse_compatibility(existing_manifest, ns_bad_roster, None, None)
+            self.assertIn("roster_file mismatch", str(cm2.exception))
 
 
 if __name__ == "__main__":

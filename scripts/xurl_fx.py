@@ -777,15 +777,19 @@ def parse_handle_timeline(
     tweets: list[dict] = []
     oldest_dt: dt.datetime | None = None
     author_entry: dict[str, str] | None = None
+    malformed_items = 0
 
     for item in raw_items:
         if not isinstance(item, dict):
+            malformed_items += 1
             continue
         tid = str(item.get("id") or "")
         if not _id(tid):
+            malformed_items += 1
             continue
         created_dt = _parse_fx_created_at(item)
         if created_dt is None:
+            malformed_items += 1
             continue
         if oldest_dt is None or created_dt < oldest_dt:
             oldest_dt = created_dt
@@ -796,6 +800,7 @@ def parse_handle_timeline(
         else:
             text = item.get("text") if isinstance(item.get("text"), str) else ""
         if not text:
+            malformed_items += 1
             continue
 
         if exclude_retweets and _is_fx_retweet(item, text):
@@ -852,11 +857,16 @@ def parse_handle_timeline(
             tw_out["entities"] = item["entities"]
         tweets.append(tw_out)
 
+    if len(raw_items) > 0 and malformed_items > 0:
+        raise ValueError(
+            f"contract_malformed_items:{malformed_items}/{len(raw_items)}"
+        )
     truncated = bool(len(raw_items) > 0 and oldest_dt is not None and oldest_dt >= start_utc)
     return {
         "tweets": tweets,
         "author_entry": author_entry,
         "raw_count": len(raw_items),
+        "malformed_items": malformed_items,
         "oldest_dt": oldest_dt,
         "truncated": truncated,
     }
@@ -907,8 +917,8 @@ def _fetch_one_handle_timeline(
                 continue
             return handle, parsed, None
         except ValueError as exc:
-            last_err = str(exc)
-            continue
+            last_err = f"contract_error:{exc}"
+            return handle, None, last_err
     return handle, None, last_err
 
 
@@ -951,6 +961,7 @@ def fetch_handle_timelines(
 
     succeeded_handles: list[str] = []
     failed_handles: list[str] = []
+    contract_error_handles: list[str] = []
     truncated_handles: list[str] = []
     errors: dict[str, str] = {}
     tweets_by_id: dict[str, dict] = {}
@@ -962,6 +973,7 @@ def fetch_handle_timelines(
             "authors": {},
             "succeeded_handles": [],
             "failed_handles": [],
+            "contract_error_handles": [],
             "truncated_handles": [],
             "errors": {},
             "rate_limited": False,
@@ -998,8 +1010,12 @@ def fetch_handle_timelines(
     for h in clean_handles:
         parsed, err = results_by_handle.get(h, (None, "missing_result"))
         if err is not None or parsed is None:
-            failed_handles.append(h)
-            errors[h] = err or "unknown"
+            err_str = err or "unknown"
+            errors[h] = err_str
+            if err_str.startswith("contract_error:"):
+                contract_error_handles.append(h)
+            else:
+                failed_handles.append(h)
             continue
         succeeded_handles.append(h)
         if parsed.get("truncated"):
@@ -1021,6 +1037,7 @@ def fetch_handle_timelines(
         "authors": authors,
         "succeeded_handles": succeeded_handles,
         "failed_handles": failed_handles,
+        "contract_error_handles": contract_error_handles,
         "truncated_handles": truncated_handles,
         "errors": errors,
         "rate_limited": stopped.is_set(),

@@ -1284,7 +1284,14 @@ def _legacy_tests(core) -> None:
         )
         ro_cache = sandbox_root / "ro_cache.json"
         # summary must NOT create or modify ro_cache even when local packs exist!
-        with mock.patch.object(core, "WIKI_ROOT", seed_dir):
+        with mock.patch.object(core, "WIKI_ROOT", seed_dir), mock.patch.dict(
+            core.PROFILES["crypto"],
+            {
+                "wiki_root": seed_dir,
+                "grok_pack_dir": seed_dir / "grok-packs" / "crypto",
+                "legacy_grok_pack_dir": seed_dir / "tmp" / "grok-crypto",
+            },
+        ):
             out_ro_txt = sandbox_root / "ro_digest.txt"
             core.main(
                 [
@@ -5066,8 +5073,10 @@ import os, sys, time
 from pathlib import Path
 import xurl_daily as x
 root = Path(sys.argv[1])
+x.PROJECT_ROOT = root
+x.DATA_ROOT = root
 x.use_fixture_profiles(data_root=root, wiki_root=root)
-x.DEFAULT_SHARED_CACHE = root / "cache.json"
+x.DEFAULT_SHARED_CACHE = root / "xurl-daily" / "author_cache.json"
 for name, cfg in x.PROFILES.items():
     cfg["work_root"] = root / name
 ledger = x.CostLedger(root / sys.argv[2] / "2026-12-21" / "cost_ledger.jsonl")
@@ -5082,7 +5091,8 @@ with x.dir_run_lock(ledger.path.parent):
     ledger.reserve(tag="test", endpoint="/2/users", query=None, reserved_usd=.05, app="same")
 """
     with tempfile.TemporaryDirectory() as d:
-        env = dict(os.environ, XURL_APP_UTC_BUDGET_USD="0.05", XURL_BIN=sys.executable, XURL_NO_FX="1", XWIRE_SKIP_BILLING_REGISTRY_TEST="1")
+        core.xwire_config.register_billing_root("same", Path(d), project_root=Path(d))
+        env = dict(os.environ, XURL_APP_UTC_BUDGET_USD="0.05", XURL_BIN=sys.executable, XURL_NO_FX="1", XWIRE_DATA_ROOT=d)
         workers = [subprocess.Popen([sys.executable, "-B", "-c", child, d, profile],
                     cwd=Path(core.__file__).parent, env=env, stderr=subprocess.PIPE, text=True)
                    for profile in ("ai", "crypto")]
