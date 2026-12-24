@@ -1,0 +1,549 @@
+#!/usr/bin/env python3
+"""Deterministic single-file Grok Box prompt renderer, manifest generator, and pre-flight verifier.
+
+Key guarantees:
+- Physically strips `profile["xurl"]` from the rendering context so paid X API budgets/endpoints
+  never leak into Grok Box prompts.
+- Injects shared `source_identity` (`list:<id> <list_filter>`) and `grok_box` free search groups,
+  runtime dependencies, and editorial rules.
+- Deterministic output by default (no timestamp unless `--include-timestamp` is passed).
+- Runs Rule Coverage Gate + reports exact byte/char counts against legacy baselines.
+- Emits `build/manifest-<profile>.json` covering prompt, roster, and runtime_deps SHA-256s.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+from typing import Any
+
+import xwire_config
+
+LEGACY_BYTE_BASELINES: dict[str, int] = {
+    "ai": 36612,      # grok-bot-ai.md (9639) + grok-bot-ai-runbook.md (26973)
+    "crypto": 50782,  # grok-bot-crypto.md (19024) + grok-bot-crypto-runbook.md (31758)
+}
+
+FORBIDDEN_XURL_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("xurl_budget_key", re.compile(r"\b(?:default_budget_usd|search_reserve_usd|list_budget_usd)\b")),
+    ("xurl_paid_endpoint", re.compile(r"/2/tweets/search/recent|/2/usage/credits")),
+    ("xurl_env_secret", re.compile(r"\b(?:XURL_APP_UTC_BUDGET_USD|Bearer\s+[A-Za-z0-9._-]{8,})\b")),
+)
+
+
+class RenderError(ValueError):
+    """Raised when rendering, coverage gate, pre-flight, or drift verification fails."""
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    return sha256_bytes(path.read_bytes())
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _display_wiki_root(raw: str) -> str:
+    home = str(Path.home())
+    if raw.startswith(home):
+        return "~" + raw[len(home):]
+    return raw
+
+
+def _format_bullets(items: list[str]) -> str:
+    if not items:
+        return "- （无）"
+    return "\n".join(f"- {item}" for item in items)
+
+
+def _format_box_search_groups(groups: list[dict[str, Any]], hotspot_only: bool) -> str:
+    if not groups:
+        if hotspot_only:
+            return (
+                "- **不做常规搜索组**（`grok_box.search_groups = []`）。\n"
+                "- 仅在列表扫描完成并运行后处理后，对最重要的 3–5 件事按需做热点追踪与按 ID 补拉。"
+            )
+        return "- （未配置额外全站搜索组）"
+    lines: list[str] = []
+    for idx, g in enumerate(groups, 1):
+        label = g.get("label") or g["id"]
+        sort_order = g.get("sort_order") or "relevancy"
+        notes = g.get("notes") or ""
+        lines.append(f"{idx}. **{label}**（`{g['id']}`，排序：`{sort_order}`）")
+        lines.append(f"   - 查询式：`{g['query']}`")
+        if notes:
+            lines.append(f"   - 说明：{notes}")
+    return "\n".join(lines)
+
+
+def _format_runtime_deps(deps: list[dict[str, Any]]) -> str:
+    if not deps:
+        return "- （无外部依赖脚本）"
+    lines: list[str] = []
+    for dep in deps:
+        req = "必选（缺失或哈希不符即阻断）" if dep.get("required") else f"可选（降级策略：`{dep.get('fallback_policy', 'disclose')}`）"
+        lines.append(
+            f"- **{dep['name']}**：仓库源 `{dep['source_in_repo']}` → Box 目标 `{dep['box_target_path']}`｜{req}"
+        )
+        if dep.get("cli_contract"):
+            lines.append(f"  - CLI 契约：{dep['cli_contract']}")
+    return "\n".join(lines)
+
+
+def compute_source_fingerprint(
+    *,
+    template_bytes: bytes,
+    runbook_bytes: bytes,
+    sanitized_profile_context: dict[str, Any],
+    dep_hashes: dict[str, str],
+) -> str:
+    payload = {
+        "template_sha256": sha256_bytes(template_bytes),
+        "runbook_sha256": sha256_bytes(runbook_bytes),
+        "profile_context": sanitized_profile_context,
+        "runtime_deps_sha256": dep_hashes,
+    }
+    return sha256_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def build_render_context(validated_profile: dict[str, Any]) -> dict[str, Any]:
+    """Build sanitized rendering context with `xurl` physically stripped."""
+    # Explicitly exclude 'xurl' so paid API keys/budgets/groups never enter template rendering.
+    sanitized = {
+        "schema_version": validated_profile["schema_version"],
+        "profile": validated_profile["profile"],
+        "title": validated_profile["title"],
+        "schedule_hint": validated_profile["schedule_hint"],
+        "rule_version": validated_profile["rule_version"],
+        "source_identity": dict(validated_profile["source_identity"]),
+        "paths": {
+            "wiki_root": _display_wiki_root(validated_profile["paths"]["wiki_root"]),
+            "reports_subdir": validated_profile["paths"]["reports_subdir"],
+            "roster_file": validated_profile["paths"]["roster_file"],
+            "grok_pack_subdir": validated_profile["paths"]["grok_pack_subdir"],
+            "legacy_grok_pack_subdir": validated_profile["paths"].get("legacy_grok_pack_subdir") or "none",
+            "drive_backup_report_dir": validated_profile["paths"].get("drive_backup_report_dir") or "none",
+            "drive_backup_rule_dir": validated_profile["paths"].get("drive_backup_rule_dir") or "none",
+        },
+        "grok_box": dict(validated_profile["grok_box"]),
+    }
+    assert "xurl" not in sanitized
+    return sanitized
+
+
+def run_rule_coverage_gate(rendered_text: str, sanitized_ctx: dict[str, Any]) -> list[str]:
+    """Assert required rules, queries, and zero xurl paid-config leakage."""
+    errors: list[str] = []
+    si = sanitized_ctx["source_identity"]
+    box = sanitized_ctx["grok_box"]
+    cp = box["collection_policy"]
+
+    if si["list_query"] not in rendered_text:
+        errors.append(f"Missing exact list_query in rendered output: {si['list_query']!r}")
+
+    box_groups = box.get("search_groups") or []
+    if box_groups:
+        for g in box_groups:
+            if g["query"] not in rendered_text:
+                errors.append(f"Missing grok_box search group query for {g['id']!r}")
+    elif cp.get("hotspot_followup_only"):
+        if "不做常规搜索组" not in rendered_text:
+            errors.append("Crypto/hotspot-only profile must explicitly state '不做常规搜索组'")
+
+    required_phrases = [
+        "LOCKED / READ-ONLY",
+        "PART B",
+        "[S, T)",
+        "跨日",
+        "证据",
+        "去重",
+        "防覆盖",
+        sanitized_ctx["paths"]["grok_pack_subdir"],
+        "严禁",
+        "反向写回",
+    ]
+    for phrase in required_phrases:
+        if phrase not in rendered_text:
+            errors.append(f"Missing required rule coverage marker: {phrase!r}")
+
+    for name, pat in FORBIDDEN_XURL_LEAK_PATTERNS:
+        if pat.search(rendered_text):
+            errors.append(f"Forbidden xurl paid-config leak detected ({name})")
+
+    return errors
+
+
+def render_profile(
+    validated_profile: dict[str, Any],
+    *,
+    project_root: Path | None = None,
+    out_dir: Path | None = None,
+    include_timestamp: bool = False,
+) -> dict[str, Any]:
+    """Render build/grok-bot-<profile>.md and build/manifest-<profile>.json."""
+    proj = (project_root or xwire_config.PROJECT_ROOT).resolve()
+    build_dir = (out_dir or (proj / "build")).resolve()
+    tmpl_path = proj / "templates" / "grok-brief.md.tmpl"
+    runbook_path = proj / "templates" / "grok-core-runbook.md"
+    if not tmpl_path.is_file() or not runbook_path.is_file():
+        raise RenderError(f"Missing templates in {proj / 'templates'}")
+
+    template_bytes = tmpl_path.read_bytes()
+    runbook_bytes = runbook_path.read_bytes()
+    sanitized_ctx = build_render_context(validated_profile)
+
+    # Compute runtime dependency SHA-256s from repo files
+    dep_records: list[dict[str, Any]] = []
+    dep_hashes: dict[str, str] = {}
+    for dep in sanitized_ctx["grok_box"].get("runtime_deps") or []:
+        src_path = Path(dep["resolved_source_path"])
+        if not src_path.is_file():
+            raise RenderError(f"Runtime dependency source not found: {src_path}")
+        digest = sha256_file(src_path)
+        dep_hashes[dep["name"]] = digest
+        dep_records.append(
+            {
+                "name": dep["name"],
+                "source_in_repo": dep["source_in_repo"],
+                "box_target_path": dep["box_target_path"],
+                "sha256": digest,
+                "required": bool(dep.get("required", False)),
+                "fallback_policy": dep.get("fallback_policy", "disclose"),
+                "cli_contract": dep.get("cli_contract", ""),
+            }
+        )
+
+    source_sha256 = compute_source_fingerprint(
+        template_bytes=template_bytes,
+        runbook_bytes=runbook_bytes,
+        sanitized_profile_context=sanitized_ctx,
+        dep_hashes=dep_hashes,
+    )
+
+    profile_name = sanitized_ctx["profile"]
+    box = sanitized_ctx["grok_box"]
+    cp = box["collection_policy"]
+    ed = box["editorial"]
+    paths = sanitized_ctx["paths"]
+    si = sanitized_ctx["source_identity"]
+    manifest_name = f"manifest-{profile_name}.json"
+
+    timestamp_line = (
+        f"\n  rendered_at_utc : {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+        if include_timestamp
+        else ""
+    )
+    max_chars = ed.get("max_chars")
+    max_chars_hint = f"全文不超过 {max_chars} 汉字；平淡日缩短篇幅，禁止凑数。" if max_chars else "平淡日缩短篇幅，禁止凑数。"
+
+    core_runbook_text = runbook_bytes.decode("utf-8")
+    core_runbook_text = (
+        core_runbook_text.replace("{{profile}}", profile_name)
+        .replace("{{reports_subdir}}", paths["reports_subdir"])
+        .replace("{{grok_pack_subdir}}", paths["grok_pack_subdir"])
+    )
+
+    replacements = {
+        "{{profile}}": profile_name,
+        "{{rule_version}}": sanitized_ctx["rule_version"],
+        "{{source_sha256}}": source_sha256,
+        "{{manifest_ref}}": manifest_name,
+        "{{timestamp_line}}": timestamp_line,
+        "{{title}}": sanitized_ctx["title"],
+        "{{schedule_hint}}": sanitized_ctx["schedule_hint"] or "按定时任务触发",
+        "{{box_workdir}}": box.get("box_workdir") or f"/home/box/{profile_name}-daily",
+        "{{box_prompt_filename}}": box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md",
+        "{{schedule_prompt}}": str(ed.get("schedule_prompt") or "").strip(),
+        "{{audience}}": str(ed.get("audience") or "").strip(),
+        "{{max_chars_hint}}": max_chars_hint,
+        "{{focus_topics_md}}": _format_bullets(list(ed.get("focus_topics") or [])),
+        "{{exclusions_md}}": _format_bullets(list(ed.get("exclusions") or [])),
+        "{{connector}}": str(cp.get("connector") or "free_x_mcp"),
+        "{{strategy}}": str(cp.get("strategy") or "exhaustive_list"),
+        "{{max_items_per_page}}": str(cp.get("max_items_per_page") or 25),
+        "{{require_hourly_reconciliation}}": "是" if cp.get("require_hourly_reconciliation") else "否",
+        "{{hotspot_followup_only}}": "是" if cp.get("hotspot_followup_only") else "否",
+        "{{list_query}}": si["list_query"],
+        "{{list_label}}": si["list_label"],
+        "{{list_tag_prefix}}": si["list_tag_prefix"],
+        "{{roster_file}}": paths["roster_file"],
+        "{{box_search_groups_md}}": _format_box_search_groups(
+            list(box.get("search_groups") or []), bool(cp.get("hotspot_followup_only"))
+        ),
+        "{{domain_specific_rules}}": str(ed.get("domain_specific_rules") or "").strip(),
+        "{{output_template}}": str(ed.get("output_template") or "").strip(),
+        "{{mac_machine_id}}": str(box.get("mac_machine_id") or "UNSET"),
+        "{{wiki_root_display}}": paths["wiki_root"],
+        "{{reports_subdir}}": paths["reports_subdir"],
+        "{{drive_backup_report_dir}}": paths["drive_backup_report_dir"],
+        "{{grok_pack_subdir}}": paths["grok_pack_subdir"],
+        "{{legacy_grok_pack_subdir}}": paths["legacy_grok_pack_subdir"],
+        "{{chat_target}}": str(box.get("chat_target") or sanitized_ctx["title"]),
+        "{{runtime_deps_md}}": _format_runtime_deps(dep_records),
+        "{{core_runbook}}": core_runbook_text.strip(),
+    }
+
+    rendered = template_bytes.decode("utf-8")
+    for placeholder, val in replacements.items():
+        rendered = rendered.replace(placeholder, val)
+
+    leftover = re.findall(r"\{\{[a-zA-Z0-9_]+\}\}", rendered)
+    if leftover:
+        raise RenderError(f"Unresolved template placeholder(s): {sorted(set(leftover))}")
+
+    gate_errors = run_rule_coverage_gate(rendered, sanitized_ctx)
+    if gate_errors:
+        raise RenderError("Rule Coverage Gate failed:\n- " + "\n- ".join(gate_errors))
+
+    prompt_filename = f"grok-bot-{profile_name}.md"
+    prompt_path = build_dir / prompt_filename
+    manifest_path = build_dir / manifest_name
+
+    rendered_bytes = rendered.encode("utf-8")
+    prompt_sha256 = sha256_bytes(rendered_bytes)
+
+    roster_abs = Path(validated_profile["paths"]["roster_path"])
+    roster_sha256 = sha256_file(roster_abs) if roster_abs.is_file() else None
+
+    baseline_bytes = LEGACY_BYTE_BASELINES.get(profile_name)
+    delta_pct = (
+        round((len(rendered_bytes) - baseline_bytes) / baseline_bytes * 100.0, 2)
+        if baseline_bytes
+        else None
+    )
+
+    manifest_doc: dict[str, Any] = {
+        "schema_version": 1,
+        "profile": profile_name,
+        "rule_version": sanitized_ctx["rule_version"],
+        "source_sha256": source_sha256,
+        "prompt": {
+            "build_file": prompt_filename,
+            "box_target_path": f"{box.get('box_workdir')}/{box.get('box_prompt_filename', prompt_filename)}",
+            "sha256": prompt_sha256,
+            "bytes": len(rendered_bytes),
+            "chars": len(rendered),
+            "lines": rendered.count("\n") + 1,
+            "legacy_baseline_bytes": baseline_bytes,
+            "delta_vs_baseline_pct": delta_pct,
+        },
+        "roster": {
+            "source_in_repo": paths["roster_file"],
+            "exists": roster_abs.is_file(),
+            "sha256": roster_sha256,
+        },
+        "runtime_deps": dep_records,
+        "outputs": {
+            "reports_subdir": paths["reports_subdir"],
+            "grok_pack_subdir": paths["grok_pack_subdir"],
+            "legacy_grok_pack_subdir": paths["legacy_grok_pack_subdir"],
+        },
+    }
+    if include_timestamp:
+        manifest_doc["rendered_at_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    atomic_write_text(prompt_path, rendered)
+    atomic_write_text(manifest_path, json.dumps(manifest_doc, ensure_ascii=False, indent=2) + "\n")
+
+    return {
+        "profile": profile_name,
+        "prompt_path": str(prompt_path),
+        "manifest_path": str(manifest_path),
+        "prompt_sha256": prompt_sha256,
+        "source_sha256": source_sha256,
+        "bytes": len(rendered_bytes),
+        "chars": len(rendered),
+        "lines": rendered.count("\n") + 1,
+        "legacy_baseline_bytes": baseline_bytes,
+        "delta_vs_baseline_pct": delta_pct,
+        "manifest": manifest_doc,
+    }
+
+
+def verify_box_preflight(
+    manifest: dict[str, Any],
+    box_file_resolver: Any,
+) -> dict[str, Any]:
+    """Verify required/optional Box runtime dependencies against manifest SHA-256s.
+
+    `box_file_resolver(box_target_path: str) -> bytes | None` reads target files on Box.
+    """
+    blocking_errors: list[str] = []
+    degraded_disclosures: list[dict[str, str]] = []
+    verified: list[str] = []
+
+    for dep in manifest.get("runtime_deps") or []:
+        name = dep["name"]
+        target = dep["box_target_path"]
+        expected = dep["sha256"]
+        required = bool(dep.get("required"))
+        content = box_file_resolver(target)
+        if content is None:
+            if required:
+                blocking_errors.append(f"Required Box dependency missing: {name} ({target})")
+            else:
+                degraded_disclosures.append(
+                    {
+                        "name": name,
+                        "status": "missing",
+                        "fallback_policy": str(dep.get("fallback_policy") or "disclose"),
+                    }
+                )
+            continue
+        actual = sha256_bytes(content)
+        if actual != expected:
+            if required:
+                blocking_errors.append(
+                    f"Required Box dependency SHA-256 mismatch for {name}: "
+                    f"expected={expected[:12]} actual={actual[:12]}"
+                )
+            else:
+                degraded_disclosures.append(
+                    {
+                        "name": name,
+                        "status": "hash_mismatch",
+                        "fallback_policy": str(dep.get("fallback_policy") or "disclose"),
+                    }
+                )
+            continue
+        verified.append(name)
+
+    return {
+        "ok": len(blocking_errors) == 0,
+        "verified": verified,
+        "blocking_errors": blocking_errors,
+        "degraded_disclosures": degraded_disclosures,
+    }
+
+
+def check_box_drift(
+    *,
+    profile: str,
+    current_box_text: str | None,
+    sync_state_dir: Path,
+) -> dict[str, Any]:
+    """Detect unknown Box-side drift against last_verified_box_sha256 without overwriting."""
+    state_file = sync_state_dir / f"{profile}.json"
+    if not state_file.is_file():
+        return {"drift_detected": False, "reason": "no_prior_baseline"}
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    last_sha = state.get("last_verified_box_sha256")
+    last_text = state.get("last_verified_box_text", "")
+    if current_box_text is None:
+        return {"drift_detected": True, "reason": "box_file_missing", "drift_dir": None}
+    current_sha = sha256_bytes(current_box_text.encode("utf-8"))
+    if last_sha and current_sha != last_sha:
+        drifts_dir = sync_state_dir / "drifts"
+        drifts_dir.mkdir(parents=True, exist_ok=True)
+        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        diff_text = "".join(
+            difflib.unified_diff(
+                last_text.splitlines(keepends=True),
+                current_box_text.splitlines(keepends=True),
+                fromfile=f"{profile}.last_verified.md",
+                tofile=f"{profile}.box_current.md",
+            )
+        )
+        diff_path = drifts_dir / f"{profile}_{stamp}.diff"
+        snap_path = drifts_dir / f"{profile}_{stamp}.last_verified.md"
+        atomic_write_text(diff_path, diff_text)
+        atomic_write_text(snap_path, last_text)
+        return {
+            "drift_detected": True,
+            "reason": "box_hash_mismatch",
+            "expected_sha256": last_sha,
+            "actual_sha256": current_sha,
+            "diff_file": str(diff_path),
+            "snapshot_file": str(snap_path),
+        }
+    return {"drift_detected": False, "reason": "matched", "sha256": current_sha}
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="Render deterministic single-file Grok Box prompts.")
+    parser.add_argument("--profile", help="Profile name (loads profiles/<name>.yaml)")
+    parser.add_argument("--profile-file", help="Explicit path to a profile YAML file")
+    parser.add_argument("--all", action="store_true", help="Render all local profiles/*.yaml (excluding example.yaml)")
+    parser.add_argument("--out-dir", help="Output directory (default: PROJECT_ROOT/build)")
+    parser.add_argument("--data-root", help="Override DATA_ROOT")
+    parser.add_argument("--wiki-root", help="Override WIKI_ROOT")
+    parser.add_argument("--include-timestamp", action="store_true", help="Include UTC timestamp in header (non-deterministic)")
+    args = parser.parse_args(argv)
+
+    targets: list[tuple[str | None, str | None]] = []
+    if args.all:
+        profiles_dir = xwire_config.PROJECT_ROOT / "profiles"
+        for p in sorted(profiles_dir.glob("*.yaml")):
+            if p.name == "example.yaml":
+                continue
+            targets.append((None, str(p)))
+        if not targets:
+            sys.exit(f"No local profile YAML files found in {profiles_dir} (excluding example.yaml)")
+    elif args.profile_file:
+        targets.append((None, args.profile_file))
+    elif args.profile:
+        targets.append((args.profile, None))
+    else:
+        parser.error("Provide --profile <name>, --profile-file <path>, or --all")
+
+    out_dir = Path(args.out_dir) if args.out_dir else None
+    results = []
+    for pname, pfile in targets:
+        try:
+            validated = xwire_config.load_profile(
+                pname,
+                profile_file=pfile,
+                data_root_arg=args.data_root,
+                wiki_root_arg=args.wiki_root,
+            )
+            res = render_profile(
+                validated,
+                out_dir=out_dir,
+                include_timestamp=args.include_timestamp,
+            )
+        except (xwire_config.ConfigError, RenderError) as exc:
+            sys.exit(f"Render failed: {exc}")
+        results.append(
+            {
+                "profile": res["profile"],
+                "prompt_path": res["prompt_path"],
+                "manifest_path": res["manifest_path"],
+                "bytes": res["bytes"],
+                "chars": res["chars"],
+                "lines": res["lines"],
+                "legacy_baseline_bytes": res["legacy_baseline_bytes"],
+                "delta_vs_baseline_pct": res["delta_vs_baseline_pct"],
+                "prompt_sha256": res["prompt_sha256"],
+                "source_sha256": res["source_sha256"],
+            }
+        )
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

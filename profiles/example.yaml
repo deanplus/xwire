@@ -1,0 +1,102 @@
+# profiles/example.yaml（全虚构脱敏示例）
+# 使用方式：复制为 profiles/news.yaml，设置 profile: news 并替换为你的真实配置（本地私有文件已被 .gitignore 忽略）
+schema_version: 1
+profile: example_ai
+title: Example AI Daily Brief
+schedule_hint: "按需运行（示例）"
+rule_version: "EX-1"
+
+# 1) 共享列表身份与原创过滤（xurl_daily.py 与 render_prompt.py 共用，不含付费权限）
+source_identity:
+  list_id: "1000000000000000001"
+  list_label: "Example AI Reading List"
+  list_tag_prefix: example_list
+  list_filter: "-is:reply -is:retweet"
+
+# 2) 共享域路径与归档配置（相对路径分别锚定 WIKI_ROOT / PROJECT_ROOT / DATA_ROOT）
+paths:
+  wiki_root: "~/xwire-example"
+  reports_subdir: "reports/example_ai"       # 锚定 WIKI_ROOT
+  roster_file: "rosters/example.md"                # 锚定 PROJECT_ROOT
+  grok_pack_subdir: "grok-packs/example_ai"        # 锚定 DATA_ROOT（唯一新写与默认读取）
+  legacy_grok_pack_subdir: "archive/example_ai"           # 锚定 WIKI_ROOT（迁移期只读 fallback）
+  drive_backup_report_dir: "PLACEHOLDER_DRIVE_REPORT_DIR"
+  drive_backup_rule_dir: "PLACEHOLDER_DRIVE_RULE_DIR"
+
+# 3) xurl 付费 X API 采集配置（仅 xurl_daily.py 读取，render_prompt.py 物理剥离整块）
+xurl:
+  default_mode: full                               # full | list-only | search-only
+  work_subdir: "example-daily-xurl"                # 锚定 DATA_ROOT
+  max_results: 100
+  list_max_pages: 10
+  gap_max_pages: 4
+  default_budget_usd: 2.00
+  search_reserve_usd: 0.25
+  flex_group_id: null
+  default_fold_authors: "fixture_author_a"
+  omitted_sources:
+    - "list_replies_and_retweets(-is:reply -is:retweet)"
+  search_groups:
+    - id: g1_core
+      label: "示例 xurl 核心组"
+      query: "(from:example_lab OR from:example_dev) -is:retweet -is:reply"
+      max_results: 20
+      sort_order: relevancy
+
+# 4) Grok Box 免费采集、依赖与编辑规则（仅 render_prompt.py 读取）
+grok_box:
+  box_workdir: "/home/box/example-daily"
+  box_prompt_filename: "grok-bot-example.md"
+  mac_machine_id: "00000000-0000-0000-0000-000000000000"
+  chat_target: "Example Daily Bot"
+  collection_policy:
+    connector: "free_x_mcp"
+    strategy: exhaustive_list                      # exhaustive_list | list_first_hotspot_followup
+    max_items_per_page: 25
+    require_hourly_reconciliation: true
+    hotspot_followup_only: false
+    allow_paid_x_api: false                        # 固定 false，校验器强制断言不得为 true
+  search_groups:
+    - id: box_g1_labs
+      label: "第 1 组（示例免费搜索组）"
+      query: "(from:example_lab OR from:example_dev) -is:retweet -is:reply"
+      sort_order: relevancy
+      notes: "仅使用免费连接器查询，列表穷尽完成时跳过本组"
+  runtime_deps:
+    - name: process_x_pages
+      source_in_repo: "box_tools/process_x_pages.py"
+      box_target_path: "/home/box/example-daily/scripts/process_x_pages.py"
+      required: true
+      fallback_policy: "none_fail_closed"
+      cli_contract: "多页路径必须合并传入单个 --site 参数，禁止重复 --site 标志"
+    - name: check_links
+      source_in_repo: "box_tools/check_links.py"
+      box_target_path: "/home/box/example-daily/tools/check_links.py"
+      required: false
+      fallback_policy: "disclose_manual_link_audit"
+    - name: check_authors
+      source_in_repo: "box_tools/check_authors.py"
+      box_target_path: "/home/box/example-daily/tools/check_authors.py"
+      required: false
+      fallback_policy: "disclose_manual_author_audit"
+  editorial:
+    max_chars: 3200
+    audience: "面向示例读者的 15 分钟中文日报"
+    schedule_prompt: |
+      为示例读者生成最近 24 小时的中文日报。启动时固定北京时间截止，只从单文件 `/home/box/example-daily/grok-bot-example.md` 读取规则。
+    focus_topics:
+      - "模型与工程发布"
+      - "开源工具与复现"
+    exclusions:
+      - "无来源传闻与引流推广"
+    output_template: |
+      > 截止时间：YYYY-MM-DD HH:mm:ss（UTC+8）｜覆盖情况：列表穷尽完成（不含回复与纯转推） / 部分 / 失败｜全站抽样 k/1
+      >
+      > 今日主线：一句话概括最有价值的新变化。
+
+      ### 今日重点
+      - **标题** — 变化或机制。为什么值得关注，或结论受什么限制。
+        @作者｜来源：列表 / 搜索｜证据：一手 / 多源 / 转述｜[原文](https://x.com/作者/status/ID)
+    domain_specific_rules: |
+      - 优先一手发布与独立复现。
+      - 平淡日缩短篇幅，禁止凑数。

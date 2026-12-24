@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "profile": "example_ai",
+  "list_id": "1000000000000000001",
+  "list_label": "Example AI Reading List",
+  "source_file": "example.md",
+  "count": 3,
+  "handles": [
+    "example_lab",
+    "example_dev",
+    "fixture_author_a"
+  ]
+}
