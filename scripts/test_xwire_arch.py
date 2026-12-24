@@ -890,20 +890,20 @@ class TestRound1ReviewFixes(unittest.TestCase):
                 dst = _box_path(dep["box_target_path"])
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(root / dep["source_in_repo"], dst)
-            self.assertTrue(render_prompt.verify_box_preflight(manifest, box_file_resolver=_box_resolver)["ok"])
+            self.assertTrue(render_prompt.verify_box_preflight(manifest, box_file_resolver=_box_resolver, repo_root=root)["ok"])
 
             # Missing roster (exists=False / sha256=None) must fail preflight
             manifest_missing_roster = copy.deepcopy(manifest)
             manifest_missing_roster["roster"]["exists"] = False
             manifest_missing_roster["roster"]["sha256"] = None
-            pf = render_prompt.verify_box_preflight(manifest_missing_roster, box_file_resolver=_box_resolver)
+            pf = render_prompt.verify_box_preflight(manifest_missing_roster, box_file_resolver=_box_resolver, repo_root=root)
             self.assertFalse(pf["ok"])
             self.assertTrue(any("roster" in e.lower() for e in pf["blocking_errors"]))
 
             # Bad declared_sha256 on required dep in manifest must fail preflight
             manifest_bad_dep = copy.deepcopy(manifest)
             manifest_bad_dep["runtime_deps"][0]["declared_sha256"] = "0" * 64
-            pf2 = render_prompt.verify_box_preflight(manifest_bad_dep, box_file_resolver=_box_resolver)
+            pf2 = render_prompt.verify_box_preflight(manifest_bad_dep, box_file_resolver=_box_resolver, repo_root=root)
             self.assertFalse(pf2["ok"])
             self.assertTrue(any("declared SHA-256 mismatch" in e for e in pf2["blocking_errors"]))
 
@@ -1300,6 +1300,86 @@ class TestRound2ReviewFixes(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm2:
                 xurl_daily._check_reuse_compatibility(m_no_sha, ns_present, None, None)
             self.assertIn("lacks fx_hybrid.roster_sha256", str(cm2.exception))
+
+
+class TestRound3ReviewFixes(unittest.TestCase):
+    """Regression tests for Round-3 default-entry fail-closed verify_box_preflight."""
+
+    def test_r3_default_entry_preflight_fail_closed_roster_deps_and_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "rosters").mkdir()
+            (root / "profiles").mkdir()
+            roster_file = root / "rosters" / "demo.json"
+            roster_file.write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw["profile"] = "demo"
+            raw["paths"]["roster_file"] = "rosters/demo.json"
+            # Mark check_links as required=True in addition to process_x_pages
+            for d in raw["grok_box"]["runtime_deps"]:
+                if d["name"] == "check_links":
+                    d["required"] = True
+            profile_yml = root / "profiles" / "demo.yaml"
+            profile_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            loaded = xwire_config.load_profile(profile_file=profile_yml, project_root=root)
+            res = render_prompt.render_profile(loaded, project_root=root, out_dir=root / "build")
+            manifest = res["manifest"]
+
+            box_fs = root / "box_fs"
+            def _box_path(bp: str) -> Path:
+                return box_fs / bp.lstrip("/")
+            def _box_resolver(bp: str) -> bytes | None:
+                p = _box_path(bp)
+                return p.read_bytes() if p.is_file() else None
+            prompt_box_dst = _box_path(manifest["prompt"]["box_target_path"])
+            prompt_box_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(res["prompt_path"], prompt_box_dst)
+            for dep in manifest["runtime_deps"]:
+                dst = _box_path(dep["box_target_path"])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / dep["source_in_repo"], dst)
+
+            # Bare default call verify_box_preflight(manifest, resolver) anchored to PROJECT_ROOT
+            with mock.patch.object(xwire_config, "PROJECT_ROOT", root):
+                # 1) Clean pass on default entry
+                pf_ok = render_prompt.verify_box_preflight(manifest, _box_resolver)
+                self.assertTrue(pf_ok["ok"], pf_ok)
+                self.assertIn("roster", pf_ok["verified"])
+                self.assertIn("prompt", pf_ok["verified"])
+                self.assertIn("check_links", pf_ok["verified"])
+
+                # 2) Tamper roster on disk -> default entry MUST fail and NOT mark roster verified
+                roster_file.write_text(json.dumps({"handles": ["tampered"]}), encoding="utf-8")
+                pf_tamper = render_prompt.verify_box_preflight(manifest, _box_resolver)
+                self.assertFalse(pf_tamper["ok"])
+                self.assertNotIn("roster", pf_tamper["verified"])
+                self.assertTrue(any("SHA-256 mismatch on disk" in e for e in pf_tamper["blocking_errors"]))
+
+                # 3) Delete roster on disk -> default entry MUST fail and NOT mark roster verified
+                roster_file.unlink()
+                pf_deleted = render_prompt.verify_box_preflight(manifest, _box_resolver)
+                self.assertFalse(pf_deleted["ok"])
+                self.assertNotIn("roster", pf_deleted["verified"])
+                self.assertTrue(any("verification failed on disk" in e for e in pf_deleted["blocking_errors"]))
+                roster_file.write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+                # 4) Remove profile-required check_links from manifest -> default entry MUST fail
+                m_drop_cl = copy.deepcopy(manifest)
+                m_drop_cl["runtime_deps"] = [d for d in m_drop_cl["runtime_deps"] if d["name"] != "check_links"]
+                pf_drop_cl = render_prompt.verify_box_preflight(m_drop_cl, _box_resolver)
+                self.assertFalse(pf_drop_cl["ok"])
+                self.assertTrue(any("check_links" in e for e in pf_drop_cl["blocking_errors"]))
+
+                # 5) Missing authoritative profile YAML -> default entry MUST fail closed
+                profile_yml.unlink()
+                pf_no_prof = render_prompt.verify_box_preflight(manifest, _box_resolver)
+                self.assertFalse(pf_no_prof["ok"])
+                self.assertNotIn("roster", pf_no_prof["verified"])
+                self.assertTrue(any("fail-closed" in e for e in pf_no_prof["blocking_errors"]))
 
 
 if __name__ == "__main__":
