@@ -1535,6 +1535,8 @@ class TestGrokPreflightFixes(unittest.TestCase):
             self.assertIn("/home/box/demo-daily/manifest-demo_reconcile.json", text_true)
             self.assertIn("本配置要求按小时计数对账", text_true)
             self.assertIn("--profile demo_reconcile", text_true)
+            self.assertIn("build/manifest-demo_reconcile.json", text_true)
+            self.assertIn("启动自动检查更新", text_true)
 
             raw_false = copy.deepcopy(raw)
             raw_false["profile"] = "demo_norec"
@@ -1550,6 +1552,7 @@ class TestGrokPreflightFixes(unittest.TestCase):
             self.assertIn("/home/box/demo-daily/manifest-demo_norec.json", text_false)
             self.assertIn("本配置不要求按小时计数对账", text_false)
             self.assertIn("--profile demo_norec", text_false)
+            self.assertIn("build/manifest-demo_norec.json", text_false)
 
     def test_check_links_accepts_multiple_asset_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

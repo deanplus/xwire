@@ -307,6 +307,9 @@ def render_profile(
     max_chars = ed.get("max_chars")
     max_chars_hint = f"全文不超过 {max_chars} 汉字；平淡日缩短篇幅，禁止凑数。" if max_chars else "平淡日缩短篇幅，禁止凑数。"
 
+    box_prompt_filename = str(box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md")
+    xwire_repo_display = _display_wiki_root(str(proj))
+
     core_runbook_text = runbook_bytes.decode("utf-8")
     core_runbook_text = (
         core_runbook_text.replace("{{profile}}", profile_name)
@@ -315,6 +318,8 @@ def render_profile(
         .replace("{{manifest_box_target_path}}", manifest_box_target_path)
         .replace("{{hourly_reconciliation_b3_note}}", hourly_reconciliation_b3_note)
         .replace("{{list_tag_prefix}}", si["list_tag_prefix"])
+        .replace("{{xwire_repo_display}}", xwire_repo_display)
+        .replace("{{box_prompt_filename}}", box_prompt_filename)
     )
 
     replacements = {
@@ -324,11 +329,12 @@ def render_profile(
         "{{manifest_ref}}": manifest_name,
         "{{manifest_box_target_path}}": manifest_box_target_path,
         "{{hourly_reconciliation_b3_note}}": hourly_reconciliation_b3_note,
+        "{{xwire_repo_display}}": xwire_repo_display,
         "{{timestamp_line}}": timestamp_line,
         "{{title}}": sanitized_ctx["title"],
         "{{schedule_hint}}": sanitized_ctx["schedule_hint"] or "按定时任务触发",
         "{{box_workdir}}": box_workdir,
-        "{{box_prompt_filename}}": box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md",
+        "{{box_prompt_filename}}": box_prompt_filename,
         "{{schedule_prompt}}": str(ed.get("schedule_prompt") or "").strip(),
         "{{audience}}": str(ed.get("audience") or "").strip(),
         "{{max_chars_hint}}": max_chars_hint,

@@ -16,9 +16,13 @@
 - **翻页与限流保护**：每页响应必须落盘（`write_to_file`），按 `next_token` 原样传给 `pagination_token` 顺序翻页，直到不再返回 `next_token`；遇到 429 等待后最多原样重试一次，失败记入缺口。遇截断或 `bytes omitted` 时按时间拆半重查，仍失败标截断。
 - **长帖全文补读**：写作前对重点条目、关键回复与截断原帖，用 `get_posts_by_ids` 按最多 7 条/批补读 `note_tweet.text`，无法取得全文时删去依赖截断部分的断言。
 
-## B3. 本地后处理与依赖脚本预检
+## B3. 启动自动同步、本地后处理与依赖脚本预检
 
-- **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，对照 Box 端配套清单 `{{manifest_box_target_path}}` 核验全部 `runtime_deps` 脚本文件存在且 SHA-256 匹配：
+- **启动自动检查更新（Mac 源头单向拉取）**：每次启动先尝试用 `CopyToBox` 读取 Mac 侧 `{{xwire_repo_display}}/build/manifest-{{profile}}.json`，与 Box 端现存 `{{manifest_box_target_path}}` 对比 `prompt.sha256` 及 `runtime_deps[*].sha256`：
+  - **哈希完全一致**：直接沿用 Box 端现存文件继续执行；
+  - **检测到源头更新**：核验新清单含有效 SHA-256 且 Box 端现存文件相对旧清单无未知本地漂移（若有未知漂移先按 B6 保留差异快照并告警停机，绝不静默覆盖），随后用 `CopyToBox` 从 `{{xwire_repo_display}}/` 单向拉取发生变化的 `build/{{box_prompt_filename}}`、`build/manifest-{{profile}}.json` 与 `runtime_deps[*].source_in_repo` 到各自 `box_target_path`，拉取后逐项核验 SHA-256 与新清单一致，并立即按新版单文件执行本期任务；
+  - **Mac 离线 / 读取失败 / 超时**：不阻塞本期运行，沿用 Box 端上次已验证通过的整套副本继续执行，并在文末自检注明「Mac 离线或不可达，未检查规则更新」。
+- **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，对照 Box 端当前生效的 `{{manifest_box_target_path}}` 核验全部 `runtime_deps` 脚本文件存在且 SHA-256 匹配：
   - 标记 `required: true` 的脚本若缺失或哈希不匹配，**立即失败阻断**，绝不误报通过；
   - 标记 `required: false` 的脚本若缺失，按配置的 `fallback_policy` 降级并在文末如实披露受限项（无法核验的条目须删除，禁止把工具不可用写成已校验）。
 - **固定运行 `process_x_pages.py`**：原始页落盘后统一运行 `process_x_pages.py` 完成去重、按 `[S, T)` 滤窗、排除误混入的回复与纯转推{{hourly_reconciliation_b3_note}}、低互动折叠（按需显式传 `--heavy-authors`）与 `--export-bundle` 推文包生成（可按需传 `--prev-cutoff`、`--incomplete-group`、`--unrecoverable-gap` 或 `--run-status` 准确记录上期截止与覆盖度）。**CLI 传参契约**：多个页面路径合并跟在同一个 `--list` / `--site` / `--byids` / `--counts` 标志之后，并显式传 `--profile {{profile}} --list-tag {{list_tag_prefix}}`；运行后核对 `summary.json` 的 `groups` 覆盖全部计划组。
