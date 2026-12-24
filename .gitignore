@@ -1,0 +1,29 @@
+# 本地私有 Profile（全部忽略，仅白名单放行脱敏示例）
+profiles/*
+!profiles/example.yaml
+
+# 本地私有名单（全部忽略，仅白名单放行说明与脱敏示例）
+rosters/*
+!rosters/README.md
+!rosters/example.md
+!rosters/example.json
+
+# 构建产物、运行时数据、计费根注册表、锁与凭据
+build/
+data/
+runs/
+tmp/
+.xwire-billing-roots.json
+.xwire-billing-roots.lock
+*.log
+.env
+.env.*
+*.local.json
+credit_runs/
+fx_runs/
+cost_ledger.jsonl
+author_cache.json
+.credits.lock
+.ledger.lock
+__pycache__/
+*.pyc
