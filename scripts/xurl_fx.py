@@ -641,7 +641,7 @@ def _request_endpoint(endpoint, deadline, stopped, *, env=None, noproxy=None):
                         continue
                     return None, f"curl_{proc.returncode}"
                 if not http_code.isdigit():
-                    return None, "bad_http_code"
+                    return None, "contract_error:bad_http_code"
                 code_int = int(http_code)
                 if code_int in _RETRY_HTTP:
                     if attempt == 0 and not stopped.is_set():
@@ -652,19 +652,22 @@ def _request_endpoint(endpoint, deadline, stopped, *, env=None, noproxy=None):
                     return None, f"http_{code_int}"
                 raw = body.read_bytes()
                 if len(raw) > _MAX_RESPONSE:
-                    return None, "response_too_large"
-                doc = json.loads(
-                    raw.decode("utf-8"),
-                    object_pairs_hook=_unique_object,
-                    parse_constant=_bad_constant,
-                )
+                    return None, "contract_error:response_too_large"
+                try:
+                    doc = json.loads(
+                        raw.decode("utf-8"),
+                        object_pairs_hook=_unique_object,
+                        parse_constant=_bad_constant,
+                    )
+                except (ValueError, UnicodeDecodeError, OverflowError, RecursionError):
+                    return None, "contract_error:bad_json"
                 return doc, None
         except subprocess.TimeoutExpired:
             if attempt == 0 and not stopped.is_set():
                 continue
             return None, "timeout"
-        except (ValueError, OSError, UnicodeDecodeError, OverflowError, RecursionError):
-            return None, "parse_error"
+        except OSError:
+            return None, "transport"
     return None, "retry_exhausted"
 
 
@@ -903,6 +906,8 @@ def _fetch_one_handle_timeline(
             if err == "rate_limited":
                 stopped.set()
                 return handle, None, "rate_limited"
+            if err.startswith("contract_error:"):
+                return handle, None, err
             continue
         try:
             parsed = parse_handle_timeline(

@@ -230,13 +230,18 @@ def render_profile(
     runbook_bytes = runbook_path.read_bytes()
     sanitized_ctx = build_render_context(validated_profile)
 
-    # Verify required roster file exists and is non-empty before building
+    # Verify required roster file exists, is non-empty, and has >= 1 valid handle (single-read)
     roster_abs = Path(validated_profile["paths"]["roster_path"])
-    if not roster_abs.is_file() or roster_abs.stat().st_size == 0:
+    try:
+        roster_handles, roster_sha256 = xwire_config.load_roster_handles_with_sha256(roster_abs)
+    except xwire_config.ConfigError as exc:
         raise RenderError(
-            f"Required roster file missing or empty: {validated_profile['paths']['roster_file']} ({roster_abs})"
+            f"Required roster file invalid or missing: {validated_profile['paths']['roster_file']} ({exc})"
+        ) from exc
+    if not roster_handles:
+        raise RenderError(
+            f"Required roster file contains 0 valid X handles: {validated_profile['paths']['roster_file']} ({roster_abs})"
         )
-    roster_sha256 = sha256_file(roster_abs)
 
     # Compute runtime dependency SHA-256s from repo files and enforce any declared_sha256
     dep_records: list[dict[str, Any]] = []
@@ -425,21 +430,71 @@ def verify_box_preflight(
     box_file_resolver: Any,
     *,
     verify_prompt: bool = True,
+    repo_root: Path | None = None,
+    expected_profile: dict[str, Any] | None = None,
+    required_dep_names: tuple[str, ...] = ("process_x_pages",),
 ) -> dict[str, Any]:
     """Verify roster integrity, rendered prompt, declared hashes, and Box runtime deps.
 
     `box_file_resolver(box_target_path: str) -> bytes | None` reads target files on Box.
+    When `repo_root` or `expected_profile` is supplied, verifies actual on-disk roster bytes,
+    valid handle count, and required runtime_deps against the expected profile contract.
     """
     blocking_errors: list[str] = []
     degraded_disclosures: list[dict[str, str]] = []
     verified: list[str] = []
 
-    # 1. Roster integrity check
+    effective_repo_root: Path | None = None
+    if repo_root is not None:
+        effective_repo_root = Path(repo_root).resolve()
+    elif expected_profile is not None:
+        proj_str = (expected_profile.get("paths") or {}).get("project_root")
+        if isinstance(proj_str, str) and proj_str:
+            effective_repo_root = Path(proj_str).resolve()
+
+    # 1. Roster integrity check (manifest metadata + actual repo file when anchored)
     roster = manifest.get("roster")
-    if not isinstance(roster, dict) or not roster.get("exists") or not _is_valid_sha256(roster.get("sha256")):
+    if (
+        not isinstance(roster, dict)
+        or not roster.get("exists")
+        or not _is_valid_sha256(roster.get("sha256"))
+        or not isinstance(roster.get("source_in_repo"), str)
+        or not str(roster.get("source_in_repo")).strip()
+    ):
         blocking_errors.append("Manifest roster is missing or lacks a valid SHA-256")
     else:
-        verified.append("roster")
+        roster_ok = True
+        if expected_profile is not None:
+            exp_roster_rel = (expected_profile.get("paths") or {}).get("roster_file")
+            if exp_roster_rel and roster.get("source_in_repo") != exp_roster_rel:
+                blocking_errors.append(
+                    f"Manifest roster source_in_repo mismatch: manifest={roster.get('source_in_repo')!r} "
+                    f"expected={exp_roster_rel!r}"
+                )
+                roster_ok = False
+        if roster_ok and effective_repo_root is not None:
+            try:
+                roster_abs = xwire_config.resolve_anchored_path(
+                    roster["source_in_repo"], effective_repo_root, "manifest.roster.source_in_repo"
+                )
+                r_handles, actual_roster_sha = xwire_config.load_roster_handles_with_sha256(roster_abs)
+            except xwire_config.ConfigError as exc:
+                blocking_errors.append(f"Roster file verification failed on disk: {exc}")
+                roster_ok = False
+            else:
+                if not r_handles:
+                    blocking_errors.append(
+                        f"Roster file on disk contains 0 valid X handles: {roster['source_in_repo']}"
+                    )
+                    roster_ok = False
+                elif actual_roster_sha != roster["sha256"]:
+                    blocking_errors.append(
+                        f"Roster file SHA-256 mismatch on disk ({roster['source_in_repo']}): "
+                        f"manifest={roster['sha256'][:12]} actual={actual_roster_sha[:12]}"
+                    )
+                    roster_ok = False
+        if roster_ok:
+            verified.append("roster")
 
     # 2. Rendered prompt artifact check
     prompt_meta = manifest.get("prompt")
@@ -461,11 +516,46 @@ def verify_box_preflight(
             else:
                 verified.append("prompt")
 
-    # 3. Runtime dependencies (declared hash + Box actual hash)
+    # 3. Runtime dependencies (required-set completeness + declared hash + Box actual hash)
     deps = manifest.get("runtime_deps")
     if not isinstance(deps, list) or len(deps) == 0:
         blocking_errors.append("Manifest runtime_deps is missing or empty")
         deps = []
+
+    deps_by_name: dict[str, dict[str, Any]] = {}
+    for dep in deps:
+        if isinstance(dep, dict) and isinstance(dep.get("name"), str) and dep["name"]:
+            deps_by_name[dep["name"]] = dep
+
+    if expected_profile is not None:
+        exp_deps = (expected_profile.get("grok_box") or {}).get("runtime_deps") or []
+        for exp_dep in exp_deps:
+            if not bool(exp_dep.get("required")):
+                continue
+            ename = exp_dep["name"]
+            mdep = deps_by_name.get(ename)
+            if mdep is None:
+                blocking_errors.append(f"Required runtime dependency missing from manifest: {ename}")
+            elif not bool(mdep.get("required")):
+                blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {ename}")
+            elif mdep.get("box_target_path") != exp_dep.get("box_target_path"):
+                blocking_errors.append(
+                    f"Required runtime dependency box_target_path mismatch for {ename}: "
+                    f"manifest={mdep.get('box_target_path')!r} expected={exp_dep.get('box_target_path')!r}"
+                )
+            else:
+                exp_decl = exp_dep.get("declared_sha256") or exp_dep.get("expected_sha256") or exp_dep.get("sha256")
+                if isinstance(exp_decl, str) and exp_decl.strip() and mdep.get("sha256") != exp_decl.strip().lower():
+                    blocking_errors.append(
+                        f"Required runtime dependency manifest SHA-256 differs from profile for {ename}"
+                    )
+    else:
+        for req_name in required_dep_names:
+            mdep = deps_by_name.get(req_name)
+            if mdep is None:
+                blocking_errors.append(f"Required runtime dependency missing from manifest: {req_name}")
+            elif not bool(mdep.get("required")):
+                blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {req_name}")
 
     for dep in deps:
         name = dep["name"]
@@ -476,6 +566,14 @@ def verify_box_preflight(
         if not _is_valid_sha256(expected):
             if required:
                 blocking_errors.append(f"Required Box dependency has invalid manifest SHA-256: {name}")
+            else:
+                degraded_disclosures.append(
+                    {
+                        "name": name,
+                        "status": "invalid_manifest_sha256",
+                        "fallback_policy": str(dep.get("fallback_policy") or "disclose"),
+                    }
+                )
             continue
         if declared is not None and declared != expected:
             if required:
@@ -483,7 +581,15 @@ def verify_box_preflight(
                     f"Required Box dependency declared SHA-256 mismatch for {name}: "
                     f"declared={str(declared)[:12]} manifest={str(expected)[:12]}"
                 )
-                continue
+            else:
+                degraded_disclosures.append(
+                    {
+                        "name": name,
+                        "status": "declared_hash_mismatch",
+                        "fallback_policy": str(dep.get("fallback_policy") or "disclose"),
+                    }
+                )
+            continue
         content = box_file_resolver(target)
         if content is None:
             if required:

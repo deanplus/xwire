@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -583,12 +584,7 @@ def build_fixture_profiles(
     }
 
 
-def load_roster_handles(path: Path | str) -> list[str]:
-    """Load unique valid X handles from a structured JSON or Markdown roster file."""
-    path = Path(path)
-    if not path.exists() or not path.is_file():
-        raise ConfigError(f"Roster file not found: {path}")
-    raw_text = path.read_text(encoding="utf-8")
+def _parse_roster_handles_text(raw_text: str, suffix: str, path: Path) -> list[str]:
     handles: list[str] = []
     seen_lower: set[str] = set()
 
@@ -602,7 +598,7 @@ def load_roster_handles(path: Path | str) -> list[str]:
                 seen_lower.add(low)
                 handles.append(cleaned)
 
-    if path.suffix.lower() == ".json":
+    if suffix.lower() == ".json":
         try:
             doc = json.loads(raw_text)
         except json.JSONDecodeError as exc:
@@ -646,6 +642,30 @@ def load_roster_handles(path: Path | str) -> list[str]:
         _add(h)
     for h in re.findall(r"(?m)^\s*[-*]\s+@([A-Za-z0-9_]{1,15})\b", raw_text):
         _add(h)
+    return handles
+
+
+def load_roster_handles_with_sha256(path: Path | str) -> tuple[list[str], str]:
+    """Single-read roster loader returning (unique valid handles, raw file SHA-256)."""
+    path = Path(path)
+    if not path.exists() or not path.is_file():
+        raise ConfigError(f"Roster file not found: {path}")
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"Unable to read roster file {path}: {exc}") from exc
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Roster file {path} is not valid UTF-8: {exc}") from exc
+    handles = _parse_roster_handles_text(raw_text, path.suffix, path)
+    return handles, digest
+
+
+def load_roster_handles(path: Path | str) -> list[str]:
+    """Load unique valid X handles from a structured JSON or Markdown roster file."""
+    handles, _ = load_roster_handles_with_sha256(path)
     return handles
 
 

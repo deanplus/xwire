@@ -5044,7 +5044,9 @@ def _regressions(core):
         root = Path(d)
         orig_roots = {k: v["work_root"] for k, v in core.PROFILES.items()}
         orig_cache = core.DEFAULT_SHARED_CACHE
+        orig_data_root = core.DATA_ROOT
         try:
+            core.DATA_ROOT = root
             for k in core.PROFILES:
                 core.PROFILES[k]["work_root"] = root / k
             core.DEFAULT_SHARED_CACHE = root / "shared_cache.json"
@@ -5058,6 +5060,7 @@ def _regressions(core):
             for k, v in orig_roots.items():
                 core.PROFILES[k]["work_root"] = v
             core.DEFAULT_SHARED_CACHE = orig_cache
+            core.DATA_ROOT = orig_data_root
         m_cap = json.loads((root / "crypto" / "2026-12-16" / "manifest.json").read_text())
         assert m_cap["run_status"] == "partial" and m_cap["merged_unique_tweets"] == 1
         assert fetch.call_count == 1

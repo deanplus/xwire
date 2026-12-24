@@ -1983,13 +1983,10 @@ def _discover_budget_roots(ledger_path: Path, current_data_root: Path) -> set[Pa
 def _check_app_budget(path, app, day, amount):
     value = os.getenv("XURL_APP_UTC_BUDGET_USD", "").strip()
     resolved_path = path.resolve()
-    current_data_root = (
-        DATA_ROOT.resolve()
-        if resolved_path.is_relative_to(DATA_ROOT.resolve())
-        else resolved_path.parent.parent.parent
-    )
-    # Fail-Closed billing root verification: even when XURL_APP_UTC_BUDGET_USD is unset,
-    # a registered app MUST NOT run under a different DATA_ROOT.
+    current_data_root = DATA_ROOT.resolve()
+    # Fail-Closed billing root verification: ALWAYS verify the actual runtime DATA_ROOT
+    # (never infer billing root from --out-dir), even when XURL_APP_UTC_BUDGET_USD is unset.
+    app_is_registered = False
     if not _IN_SELF_TEST and app and app != "default":
         try:
             xwire_config.verify_billing_root(
@@ -1998,19 +1995,31 @@ def _check_app_budget(path, app, day, amount):
                 project_root=PROJECT_ROOT,
                 require_registered=bool(value),
             )
+            app_is_registered = app in xwire_config.read_billing_roots(PROJECT_ROOT)
         except xwire_config.ConfigError as exc:
             sys.exit(
                 f"Billing root registry check failed: {exc}. "
                 f"Run `python3 scripts/xurl_daily.py register-billing-root --app {app} --data-root {current_data_root}` first."
             )
+    if app_is_registered and not resolved_path.is_relative_to(current_data_root):
+        sys.exit(
+            f"Billing root registry check failed: ledger path {resolved_path} is outside "
+            f"canonical DATA_ROOT={current_data_root} for registered app {app!r}."
+        )
     if not value:
         return
     limit = _validate_finite_nonneg(float(value)) if re.fullmatch(r"(?:\d+\.?\d*|\.\d+)", value) else None
     if limit is None:
         sys.exit("Invalid XURL_APP_UTC_BUDGET_USD. Expected a nonnegative USD amount.")
     roots = _discover_budget_roots(resolved_path, current_data_root)
-    if not app or app == "default" or resolved_path.parent.parent not in roots or resolved_path.name != "cost_ledger.jsonl":
-        sys.exit("Shared cap requires an explicit app and a standard profile output directory")
+    if (
+        not app
+        or app == "default"
+        or not resolved_path.is_relative_to(current_data_root)
+        or resolved_path.parent.parent not in roots
+        or resolved_path.name != "cost_ledger.jsonl"
+    ):
+        sys.exit("Shared cap requires an explicit app and a standard profile output directory inside DATA_ROOT")
     entries = []
     seen = set()
     for root in roots:
@@ -2074,12 +2083,13 @@ def _serialize_ledger_write(method):
                     raise PreflightBlockedError(sanitize_error_text(str(exc))) from exc
                 check_start()
         resolved_p = self.path.resolve()
-        in_data_root = resolved_p.is_relative_to(DATA_ROOT.resolve())
+        runtime_data_root = DATA_ROOT.resolve()
+        in_data_root = resolved_p.is_relative_to(runtime_data_root)
         if not os.getenv("XURL_APP_UTC_BUDGET_USD") and not in_data_root and not any(
             resolved_p.parent.parent == cfg["work_root"].resolve() for cfg in PROFILES.values()
         ):
             return method(self, **kwargs)
-        lock = DEFAULT_SHARED_CACHE.parent / ".ledger.lock"
+        lock = runtime_data_root / "xurl-daily" / ".ledger.lock"
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("a") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
@@ -3491,12 +3501,11 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         if not fx_roster_path.is_absolute():
             fx_roster_path = (PROJECT_ROOT / fx_roster_path).resolve()
         try:
-            fx_roster_handles = xwire_config.load_roster_handles(fx_roster_path)
+            fx_roster_handles, fx_roster_sha256 = xwire_config.load_roster_handles_with_sha256(fx_roster_path)
         except xwire_config.ConfigError as exc:
             sys.exit(f"Failed to load roster for fx-hybrid: {exc}")
         if not fx_roster_handles:
             sys.exit(f"Roster file {fx_roster_path} contains 0 valid X handles.")
-        fx_roster_sha256 = hashlib.sha256(fx_roster_path.read_bytes()).hexdigest()
 
     # Anchor 7-day Recent Search limit strictly to actual request time (now_bj)
     recent_floor = (
@@ -4007,30 +4016,10 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 cache_updates.update(fx_res["authors"])
 
             fx_tweets = list(fx_res.get("tweets", []))
+            fx_succeeded = list(fx_res.get("succeeded_handles", []))
             fx_contract_errors = list(fx_res.get("contract_error_handles", []))
             fx_failed = list(fx_res.get("failed_handles", []))
             fx_truncated = list(fx_res.get("truncated_handles", []))
-            pages_dir.mkdir(parents=True, exist_ok=True)
-            fx_nonce = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            fx_page_name = f"{list_prefix}_main_{fx_nonce}_fxhybrid.json"
-            fx_page_path = pages_dir / fx_page_name
-            fx_payload = {
-                "data": fx_tweets,
-                "meta": {
-                    "result_count": len(fx_tweets),
-                    "backend": "fx-hybrid",
-                    "roster_count": len(fx_roster_handles),
-                    "roster_sha256": fx_roster_sha256,
-                    "succeeded_handles": len(fx_res["succeeded_handles"]),
-                    "failed_handles": len(fx_failed),
-                    "contract_error_handles": len(fx_contract_errors),
-                    "truncated_handles": len(fx_truncated),
-                    "rate_limited": bool(fx_res["rate_limited"]),
-                },
-            }
-            fx_bytes = json.dumps(fx_payload, ensure_ascii=False, indent=2).encode("utf-8")
-            fx_page_path.write_bytes(fx_bytes)
-            fx_sha = hashlib.sha256(fx_bytes).hexdigest()
 
             # Fail-Closed: contract_error_handles (HTTP 200 with malformed/unparseable schema)
             # MUST NOT be routed to paid X API fallback.
@@ -4061,29 +4050,65 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     )
                 planned_tasks = fb_tasks + planned_tasks
 
-            if fx_contract_errors:
-                fx_status = "partial" if fx_tweets else "failed"
-                fx_pages = 1 if fx_tweets else 0
-                fx_stop = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
-            else:
-                fx_status = "empty" if not fx_tweets else "complete"
+            fx_page_files: list[str] = []
+            fx_page_sha256s: dict[str, str] = {}
+            if fx_succeeded:
+                pages_dir.mkdir(parents=True, exist_ok=True)
+                fx_nonce = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                fx_page_name = f"{list_prefix}_main_{fx_nonce}_fxhybrid.json"
+                fx_page_path = pages_dir / fx_page_name
+                fx_payload = {
+                    "data": fx_tweets,
+                    "meta": {
+                        "result_count": len(fx_tweets),
+                        "backend": "fx-hybrid",
+                        "roster_count": len(fx_roster_handles),
+                        "roster_sha256": fx_roster_sha256,
+                        "succeeded_handles": len(fx_succeeded),
+                        "failed_handles": len(fx_failed),
+                        "contract_error_handles": len(fx_contract_errors),
+                        "truncated_handles": len(fx_truncated),
+                        "rate_limited": bool(fx_res["rate_limited"]),
+                    },
+                }
+                fx_bytes = json.dumps(fx_payload, ensure_ascii=False, indent=2).encode("utf-8")
+                fx_page_path.write_bytes(fx_bytes)
+                fx_sha = hashlib.sha256(fx_bytes).hexdigest()
+                fx_page_files = [fx_page_name]
+                fx_page_sha256s = {fx_page_name: fx_sha}
                 fx_pages = 1
-                fx_stop = (
-                    f"fx_hybrid_fallback({len(fallback_handles)}_handles)"
-                    if fallback_handles
-                    else "fx_hybrid_complete"
-                )
+                if fx_contract_errors:
+                    fx_status = "partial"
+                    fx_stop = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
+                else:
+                    fx_status = "empty" if not fx_tweets else "complete"
+                    fx_stop = (
+                        f"fx_hybrid_fallback({len(fallback_handles)}_handles)"
+                        if fallback_handles
+                        else "fx_hybrid_complete"
+                    )
+            else:
+                fx_pages = 0
+                fx_status = "failed"
+                if fx_contract_errors:
+                    fx_stop = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
+                elif fallback_handles:
+                    fx_stop = f"fx_hybrid_all_failed_fallback({len(fallback_handles)}_handles)"
+                else:
+                    fx_stop = "fx_hybrid_all_failed"
+
             fx_group_res = {
                 "tag": f"{list_prefix}_main",
                 "query": f"fx-hybrid:{fx_roster_path.name if fx_roster_path else 'roster'}",
                 "start_time": to_x_utc(effective_window_start),
                 "end_time": to_x_utc(cutoff),
                 "pages": fx_pages,
-                "page_files": [fx_page_name],
-                "page_sha256s": {fx_page_name: fx_sha},
+                "page_files": fx_page_files,
+                "page_sha256s": fx_page_sha256s,
                 "raw_count": len(fx_tweets),
                 "out_of_window_dropped": 0,
-                "malformed_count": len(fx_contract_errors),
+                "malformed_count": 0,
+                "contract_error_handles_count": len(fx_contract_errors),
                 "status": fx_status,
                 "stop_reason": fx_stop,
                 "has_more_token": False,
@@ -4207,6 +4232,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             or bool(r.get("uncertain_outcome"))
             or int(r.get("partial_errors_count", 0)) > 0
             or int(r.get("malformed_count", 0)) > 0
+            or int(r.get("contract_error_handles_count", 0)) > 0
         ]
         degraded_reused = [
             g
@@ -4310,6 +4336,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 )
                 or g.get("has_more_token")
                 or int(g.get("malformed_count", 0)) > 0
+                or int(g.get("contract_error_handles_count", 0)) > 0
             )
         )
         malformed_records = sum(int(g.get("malformed_count", 0)) for g in group_results)
@@ -5420,6 +5447,7 @@ def cmd_merge(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 )
                 or g.get("has_more_token")
                 or int(g.get("malformed_count", 0)) > 0
+                or int(g.get("contract_error_handles_count", 0)) > 0
             )
         )
         malformed_records = sum(int(g.get("malformed_count", 0)) for g in loaded_groups)
@@ -6584,7 +6612,15 @@ def _check_reuse_compatibility(
             mismatches.append(
                 f"roster_file mismatch (existing={ext_roster_name}, requested={req_roster.name})"
             )
-        elif req_roster.is_file() and ext_roster_sha:
+        elif not req_roster.is_file():
+            mismatches.append(
+                f"requested --roster-file does not exist or is not a file: {req_roster}"
+            )
+        elif not isinstance(ext_roster_sha, str) or not ext_roster_sha.strip():
+            mismatches.append(
+                "existing manifest lacks fx_hybrid.roster_sha256; cannot verify explicit --roster-file"
+            )
+        else:
             req_sha = hashlib.sha256(req_roster.read_bytes()).hexdigest()
             if ext_roster_sha != req_sha:
                 mismatches.append(
