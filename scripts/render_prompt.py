@@ -291,6 +291,13 @@ def render_profile(
     paths = sanitized_ctx["paths"]
     si = sanitized_ctx["source_identity"]
     manifest_name = f"manifest-{profile_name}.json"
+    box_workdir = str(box.get("box_workdir") or f"/home/box/{profile_name}-daily").rstrip("/")
+    manifest_box_target_path = f"{box_workdir}/{manifest_name}"
+    hourly_reconciliation_b3_note = (
+        "（本配置要求按小时计数对账：传入全部 `--counts c1.json c2.json ...`）"
+        if cp.get("require_hourly_reconciliation")
+        else "（本配置不要求按小时计数对账，无需传 `--counts`）"
+    )
 
     timestamp_line = (
         f"\n  rendered_at_utc : {dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
@@ -305,6 +312,9 @@ def render_profile(
         core_runbook_text.replace("{{profile}}", profile_name)
         .replace("{{reports_subdir}}", paths["reports_subdir"])
         .replace("{{grok_pack_subdir}}", paths["grok_pack_subdir"])
+        .replace("{{manifest_box_target_path}}", manifest_box_target_path)
+        .replace("{{hourly_reconciliation_b3_note}}", hourly_reconciliation_b3_note)
+        .replace("{{list_tag_prefix}}", si["list_tag_prefix"])
     )
 
     replacements = {
@@ -312,10 +322,12 @@ def render_profile(
         "{{rule_version}}": sanitized_ctx["rule_version"],
         "{{source_sha256}}": source_sha256,
         "{{manifest_ref}}": manifest_name,
+        "{{manifest_box_target_path}}": manifest_box_target_path,
+        "{{hourly_reconciliation_b3_note}}": hourly_reconciliation_b3_note,
         "{{timestamp_line}}": timestamp_line,
         "{{title}}": sanitized_ctx["title"],
         "{{schedule_hint}}": sanitized_ctx["schedule_hint"] or "按定时任务触发",
-        "{{box_workdir}}": box.get("box_workdir") or f"/home/box/{profile_name}-daily",
+        "{{box_workdir}}": box_workdir,
         "{{box_prompt_filename}}": box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md",
         "{{schedule_prompt}}": str(ed.get("schedule_prompt") or "").strip(),
         "{{audience}}": str(ed.get("audience") or "").strip(),
@@ -378,9 +390,10 @@ def render_profile(
         "profile": profile_name,
         "rule_version": sanitized_ctx["rule_version"],
         "source_sha256": source_sha256,
+        "manifest_box_target_path": manifest_box_target_path,
         "prompt": {
             "build_file": prompt_filename,
-            "box_target_path": f"{box.get('box_workdir')}/{box.get('box_prompt_filename', prompt_filename)}",
+            "box_target_path": f"{box_workdir}/{box.get('box_prompt_filename', prompt_filename)}",
             "sha256": prompt_sha256,
             "bytes": len(rendered_bytes),
             "chars": len(rendered),

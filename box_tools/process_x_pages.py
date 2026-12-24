@@ -165,13 +165,30 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--start", required=True, help="Window start (ISO UTC or +08:00)")
     parser.add_argument("--end", required=True, help="Window end (ISO UTC or +08:00)")
     parser.add_argument("--list", dest="list_pages", action="append", nargs="+", default=[], help="List page JSON files")
+    parser.add_argument("--list-tag", default="list", help="Group tag for --list pages (e.g. ai_list, bot; default: list)")
     parser.add_argument("--site", dest="site_pages", action="append", nargs="+", default=[], help="Site search tag=path pairs")
     parser.add_argument("--byids", dest="byids_pages", action="append", nargs="+", default=[], help="By-IDs lookup JSON files")
-    parser.add_argument("--counts", help="Optional hourly counts JSON file")
+    parser.add_argument("--counts", dest="counts_pages", action="append", nargs="+", default=[], help="Optional hourly counts JSON file(s)")
     parser.add_argument("--out", required=True, help="Output directory for digest.md, tweets.json, summary.json")
     parser.add_argument("--export-bundle", help="Optional normalized bundle JSON output path")
     parser.add_argument("--profile", default="unknown", help="Profile name for bundle metadata")
     parser.add_argument("--heavy-authors", default="", help="Comma-separated handles to fold when low-engagement")
+    parser.add_argument("--prev-cutoff", default=None, help="Optional previous run cutoff (ISO UTC or +08:00)")
+    parser.add_argument(
+        "--run-status",
+        choices=("auto", "complete", "partial", "empty", "failed"),
+        default="auto",
+        help="Bundle run_status override (default: auto)",
+    )
+    parser.add_argument(
+        "--incomplete-group",
+        dest="incomplete_groups",
+        action="append",
+        nargs="+",
+        default=[],
+        help="Group tag(s) whose pagination/collection was incomplete",
+    )
+    parser.add_argument("--unrecoverable-gap", default=None, help="Optional description of an unrecoverable gap")
     args = parser.parse_args(argv)
 
     start_dt = parse_iso_utc(args.start)
@@ -179,11 +196,12 @@ def main(argv: list[str] | None = None) -> None:
     if start_dt >= end_dt:
         sys.exit("Error: --start must be earlier than --end")
 
+    list_tag = (args.list_tag or "list").strip() or "list"
     heavy_set = {h.strip().lstrip("@").lower() for h in args.heavy_authors.split(",") if h.strip()}
 
     sources: list[tuple[str, Path, bool]] = []
     for p in _flatten(args.list_pages):
-        sources.append(("list", Path(p), True))
+        sources.append((list_tag, Path(p), True))
     for spec in _flatten(args.site_pages):
         if "=" not in spec:
             sys.exit(f"Invalid --site spec (expected tag=path): {spec!r}")
@@ -219,7 +237,7 @@ def main(argv: list[str] | None = None) -> None:
                 st["out_of_window_dropped"] += 1
                 continue
             st["raw_count"] += 1
-            if tag == "list":
+            if tag == list_tag:
                 list_hourly[ts.strftime("%Y-%m-%dT%H:00:00Z")] += 1
 
             tid = norm["id"]
@@ -241,26 +259,36 @@ def main(argv: list[str] | None = None) -> None:
     merged = sorted(by_id.values(), key=lambda x: (x["created_at_utc"], x["id"]), reverse=True)
 
     counts_reconciliation: dict[str, Any] = {}
-    if args.counts:
-        counts_path = Path(args.counts)
-        if counts_path.exists():
+    counts_paths = [Path(p) for p in _flatten(args.counts_pages)]
+    if counts_paths:
+        bucket_by_span: dict[tuple[str, str], tuple[str, int]] = {}
+        for counts_path in counts_paths:
+            if not counts_path.exists():
+                sys.exit(f"Counts file not found: {counts_path}")
             c_payload = json.loads(counts_path.read_text(encoding="utf-8"))
-            expected_hourly: dict[str, int] = {}
             for row in c_payload.get("data", []) if isinstance(c_payload, dict) else []:
                 if isinstance(row, dict) and row.get("start"):
-                    hr = parse_iso_utc(str(row["start"])).strftime("%Y-%m-%dT%H:00:00Z")
-                    expected_hourly[hr] = int(row.get("tweet_count") or 0)
-            diffs = {}
-            for hr in sorted(set(expected_hourly) | set(list_hourly)):
-                exp = expected_hourly.get(hr, 0)
-                got = list_hourly.get(hr, 0)
-                if exp != got:
-                    diffs[hr] = {"expected": exp, "actual": got, "delta": got - exp}
-            counts_reconciliation = {
-                "expected_total": sum(expected_hourly.values()),
-                "actual_list_total": sum(list_hourly.values()),
-                "hourly_diffs": diffs,
-            }
+                    st_dt = parse_iso_utc(str(row["start"]))
+                    st_iso = st_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                    en_raw = row.get("end")
+                    en_iso = parse_iso_utc(str(en_raw)).strftime("%Y-%m-%dT%H:%M:%SZ") if en_raw else ""
+                    hr = st_dt.strftime("%Y-%m-%dT%H:00:00Z")
+                    bucket_by_span[(st_iso, en_iso)] = (hr, int(row.get("tweet_count") or 0))
+        expected_hourly: dict[str, int] = {}
+        for hr, cnt in bucket_by_span.values():
+            expected_hourly[hr] = expected_hourly.get(hr, 0) + cnt
+        diffs = {}
+        for hr in sorted(set(expected_hourly) | set(list_hourly)):
+            exp = expected_hourly.get(hr, 0)
+            got = list_hourly.get(hr, 0)
+            if exp != got:
+                diffs[hr] = {"expected": exp, "actual": got, "delta": got - exp}
+        counts_reconciliation = {
+            "files": len(counts_paths),
+            "expected_total": sum(expected_hourly.values()),
+            "actual_list_total": sum(list_hourly.values()),
+            "hourly_diffs": diffs,
+        }
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -301,19 +329,43 @@ def main(argv: list[str] | None = None) -> None:
     atomic_write_text(out_dir / "digest.md", "\n".join(lines) + "\n")
 
     if args.export_bundle:
+        prev_cutoff_bj = (
+            parse_iso_utc(args.prev_cutoff).astimezone(TZ_BJ).isoformat(timespec="seconds")
+            if args.prev_cutoff
+            else None
+        )
+        incomplete_groups = list(dict.fromkeys(g.strip() for g in _flatten(args.incomplete_groups) if g.strip()))
+        unrecoverable_gap = (
+            args.unrecoverable_gap.strip()
+            if isinstance(args.unrecoverable_gap, str) and args.unrecoverable_gap.strip()
+            else None
+        )
+        has_partial_signal = bool(
+            incomplete_groups or unrecoverable_gap or counts_reconciliation.get("hourly_diffs")
+        )
+        if args.run_status != "auto":
+            run_status = args.run_status
+        elif has_partial_signal:
+            run_status = "partial"
+        elif not merged:
+            run_status = "empty"
+        else:
+            run_status = "complete"
+        coverage_status = run_status
+
         bundle = {
             "profile": args.profile,
             "collector": "grok-box",
             "report_date": end_dt.astimezone(TZ_BJ).strftime("%Y-%m-%d"),
-            "run_status": "empty" if not merged else "complete",
+            "run_status": run_status,
             "cutoff_bj": end_dt.astimezone(TZ_BJ).isoformat(timespec="seconds"),
             "window_start_bj": start_dt.astimezone(TZ_BJ).isoformat(timespec="seconds"),
-            "prev_cutoff_bj": None,
+            "prev_cutoff_bj": prev_cutoff_bj,
             "coverage": {
-                "status": "empty" if not merged else "complete",
+                "status": coverage_status,
                 "omitted_sources": ["list_replies_and_retweets(-is:reply -is:retweet)"],
-                "incomplete_groups": [],
-                "unrecoverable_gap": None,
+                "incomplete_groups": incomplete_groups,
+                "unrecoverable_gap": unrecoverable_gap,
                 "unscanned_history": [],
             },
             "merged_unique_tweets": len(merged),

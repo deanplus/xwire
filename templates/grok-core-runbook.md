@@ -18,10 +18,10 @@
 
 ## B3. 本地后处理与依赖脚本预检
 
-- **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，对照配套 `manifest-{{profile}}.json` 核验全部 `runtime_deps` 脚本文件存在且 SHA-256 匹配：
+- **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，对照 Box 端配套清单 `{{manifest_box_target_path}}` 核验全部 `runtime_deps` 脚本文件存在且 SHA-256 匹配：
   - 标记 `required: true` 的脚本若缺失或哈希不匹配，**立即失败阻断**，绝不误报通过；
   - 标记 `required: false` 的脚本若缺失，按配置的 `fallback_policy` 降级并在文末如实披露受限项（无法核验的条目须删除，禁止把工具不可用写成已校验）。
-- **固定运行 `process_x_pages.py`**：原始页落盘后统一运行 `process_x_pages.py` 完成去重、按 `[S, T)` 滤窗、排除误混入的回复与纯转推、逐小时对账、低互动折叠与 `--export-bundle` 推文包生成。**CLI 传参契约**：多个页面路径合并跟在同一个 `--list` / `--site` / `--byids` 标志之后，运行后核对 `summary.json` 的 `groups` 覆盖全部计划组。
+- **固定运行 `process_x_pages.py`**：原始页落盘后统一运行 `process_x_pages.py` 完成去重、按 `[S, T)` 滤窗、排除误混入的回复与纯转推{{hourly_reconciliation_b3_note}}、低互动折叠（按需显式传 `--heavy-authors`）与 `--export-bundle` 推文包生成（可按需传 `--prev-cutoff`、`--incomplete-group`、`--unrecoverable-gap` 或 `--run-status` 准确记录上期截止与覆盖度）。**CLI 传参契约**：多个页面路径合并跟在同一个 `--list` / `--site` / `--byids` / `--counts` 标志之后，并传 `--list-tag {{list_tag_prefix}}`；运行后核对 `summary.json` 的 `groups` 覆盖全部计划组。
 - **只读精简阅读稿**：写日报优先读取 `digest.md`，仅在定点核验全文时回查 `tweets.json`，不再临场编写临时合并统计脚本。
 
 ## B4. 证据溯源、去重与口径
@@ -35,7 +35,7 @@
 
 1. **交付前机械核验**：按配置运行 `check_links.py` / `check_authors.py`（或等价核验），逐项检查 `/status/<id>` 存在性、作者 handle 一致性、跨栏去重、字数限制、主消息与完整版一致性；改稿后重查，未通过先修正、降级或删除再发。
 2. **日报成稿唯一写入目标**：定稿先存 Box 本地目录，再经 `CopyFromBox` 归档至 Mac Wiki `{{reports_subdir}}/YYYY-MM-DD.md`，写后必须用 `CopyToBox` 回读比对哈希。同日重跑先另存旧版并核对人工修改，禁止用更早截止、残稿或更差采样覆盖已有稿。
-3. **推文包统一落盘目录（不走 Drive 镜像）**：推文包按与 `xurl_daily.py` 对齐的 13 键结构导出至 Box `exports/YYYY-MM-DD.<run_id>.json`，随后单次 `CopyFromBox` 同步至本地 `xwire` 运行时数据目录 `{{grok_pack_subdir}}/YYYY-MM-DD.json`（保留北京时间当天及前 6 天；同日防覆盖：仅当截止未倒退、无新增覆盖缺口且保留旧包全部 ID 及其出处时才替换，否则写 `YYYY-MM-DD.partial.json`）。导出失败、拒绝或超时不重试，与日报归档分别如实报告。
+3. **推文包统一落盘目录（不走 Drive 镜像）**：推文包按与 `xurl_daily.py` 兼容的 11 键核心结构（`profile`、`collector`、`report_date`、`run_status`、`cutoff_bj`、`window_start_bj`、`prev_cutoff_bj`、`coverage`、`merged_unique_tweets`、`groups`、`tweets`；领域扩展键可按需追加）导出至 Box `exports/YYYY-MM-DD.<run_id>.json`，随后单次 `CopyFromBox` 同步至本地 `xwire` 运行时数据目录 `{{grok_pack_subdir}}/YYYY-MM-DD.json`（保留北京时间当天及前 6 天；同日防覆盖：仅当截止未倒退、无新增覆盖缺口且保留旧包全部 ID 及其出处时才替换，否则写 `YYYY-MM-DD.partial.json`）。导出失败、拒绝或超时不重试，与日报归档分别如实报告。
 4. **备用归档（仅限日报）**：Mac 离线或受阻时，日报可按配置写入授权的备用 Drive 目录（纯 Markdown 同名，写后回读校验哈希）；推文包不走 Drive 镜像。
 
 ## B6. 复盘建议与单向发布纪律（严禁反向写回）

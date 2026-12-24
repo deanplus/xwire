@@ -1407,5 +1407,148 @@ class TestRound3ReviewFixes(unittest.TestCase):
                 self.assertTrue(any("fail-closed" in e for e in pf_no_prof["blocking_errors"]))
 
 
+class TestGrokPreflightFixes(unittest.TestCase):
+    """Regression tests for Grok Bot Round 1 preflight blockers & optimizations."""
+
+    def test_process_x_pages_list_tag_multi_counts_and_partial_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            page = root / "list_p1.json"
+            page.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "91001",
+                                "author_id": "555",
+                                "created_at": "2026-12-22T05:10:00Z",
+                                "text": "Tweet in hour 05",
+                                "public_metrics": {"like_count": 30},
+                            }
+                        ],
+                        "includes": {"users": [{"id": "555", "username": "alice"}]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c1 = root / "c1.json"
+            c1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {"start": "2026-12-22T05:00:00Z", "end": "2026-12-22T06:00:00Z", "tweet_count": 1},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c2 = root / "c2.json"
+            c2.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {"start": "2026-12-22T05:00:00Z", "end": "2026-12-22T06:00:00Z", "tweet_count": 1},
+                            {"start": "2026-12-22T06:00:00Z", "end": "2026-12-22T07:00:00Z", "tweet_count": 2},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = root / "out"
+            bundle = root / "bundle.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "ai",
+                    "--list-tag", "ai_list",
+                    "--list", str(page),
+                    "--counts", str(c1), str(c2),
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--prev-cutoff", "2026-12-22T00:00:00+08:00",
+                    "--incomplete-group", "g3_media",
+                    "--unrecoverable-gap", "hour 06 missing 2 tweets",
+                    "--out", str(out_dir),
+                    "--export-bundle", str(bundle),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("ai_list", summary["groups"])
+            self.assertEqual(summary["counts_reconciliation"]["files"], 2)
+            self.assertEqual(summary["counts_reconciliation"]["expected_total"], 3)
+            self.assertEqual(summary["counts_reconciliation"]["actual_list_total"], 1)
+            self.assertIn("2026-12-22T06:00:00Z", summary["counts_reconciliation"]["hourly_diffs"])
+
+            bdoc = json.loads(bundle.read_text(encoding="utf-8"))
+            self.assertEqual(
+                set(bdoc.keys()),
+                {
+                    "profile",
+                    "collector",
+                    "report_date",
+                    "run_status",
+                    "cutoff_bj",
+                    "window_start_bj",
+                    "prev_cutoff_bj",
+                    "coverage",
+                    "merged_unique_tweets",
+                    "groups",
+                    "tweets",
+                },
+            )
+            self.assertEqual(bdoc["run_status"], "partial")
+            self.assertEqual(bdoc["coverage"]["status"], "partial")
+            self.assertEqual(bdoc["prev_cutoff_bj"], "2026-12-22T00:00:00+08:00")
+            self.assertEqual(bdoc["coverage"]["incomplete_groups"], ["g3_media"])
+            self.assertEqual(bdoc["coverage"]["unrecoverable_gap"], "hour 06 missing 2 tweets")
+            self.assertEqual(bdoc["tweets"][0]["sources"], ["ai_list"])
+
+    def test_render_prompt_manifest_box_path_and_conditional_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "rosters").mkdir()
+            (root / "profiles").mkdir()
+            (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw["profile"] = "demo_reconcile"
+            raw["paths"]["roster_file"] = "rosters/demo.json"
+            raw["grok_box"]["box_workdir"] = "/home/box/demo-daily"
+            raw["grok_box"]["collection_policy"]["require_hourly_reconciliation"] = True
+            p_true_yml = root / "profiles" / "demo_reconcile.yaml"
+            p_true_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            loaded_true = xwire_config.load_profile(profile_file=p_true_yml, project_root=root)
+            res_true = render_prompt.render_profile(loaded_true, project_root=root, out_dir=root / "build")
+            self.assertEqual(
+                res_true["manifest"]["manifest_box_target_path"],
+                "/home/box/demo-daily/manifest-demo_reconcile.json",
+            )
+            text_true = Path(res_true["prompt_path"]).read_text(encoding="utf-8")
+            self.assertIn("/home/box/demo-daily/manifest-demo_reconcile.json", text_true)
+            self.assertIn("本配置要求按小时计数对账", text_true)
+
+            raw_false = copy.deepcopy(raw)
+            raw_false["profile"] = "demo_norec"
+            raw_false["grok_box"]["collection_policy"]["require_hourly_reconciliation"] = False
+            raw_false["grok_box"]["collection_policy"]["hotspot_followup_only"] = True
+            raw_false["grok_box"]["search_groups"] = []
+            p_false_yml = root / "profiles" / "demo_norec.yaml"
+            p_false_yml.write_text(yaml.safe_dump(raw_false, sort_keys=False), encoding="utf-8")
+
+            loaded_false = xwire_config.load_profile(profile_file=p_false_yml, project_root=root)
+            res_false = render_prompt.render_profile(loaded_false, project_root=root, out_dir=root / "build")
+            text_false = Path(res_false["prompt_path"]).read_text(encoding="utf-8")
+            self.assertIn("/home/box/demo-daily/manifest-demo_norec.json", text_false)
+            self.assertIn("本配置不要求按小时计数对账", text_false)
+
+
 if __name__ == "__main__":
     unittest.main()

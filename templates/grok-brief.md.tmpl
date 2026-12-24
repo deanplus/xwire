@@ -7,7 +7,7 @@
 -->
 # {{title}}
 
-> 定时触发：{{schedule_hint}}｜规则版本：`{{rule_version}}`｜单文件入口：`{{box_workdir}}/{{box_prompt_filename}}`
+> 定时触发：{{schedule_hint}}｜规则版本：`{{rule_version}}`｜单文件入口：`{{box_workdir}}/{{box_prompt_filename}}`｜预检清单：`{{manifest_box_target_path}}`
 > 本文件由 `xwire` 确定性渲染生成。**Part A 为只读锁定区（LOCKED / READ-ONLY）**，**Part B 为工程执行规程（RUNBOOK）**；严禁在日常运行中直接覆写本文件或反向写回 `xwire` 源头。
 
 ## 定时任务入口提示语
@@ -52,6 +52,7 @@
 ## A5. 归档目标、聊天交付与 Box 依赖清单
 
 - **Box 工作目录**：`{{box_workdir}}`
+- **Box 预检清单路径**：`{{manifest_box_target_path}}`
 - **Mac 同步参数**：`machineId = {{mac_machine_id}}`，Wiki 根 `{{wiki_root_display}}`
 - **日报归档目标**：`{{reports_subdir}}/YYYY-MM-DD.md`（备用 Drive 日报目录：`{{drive_backup_report_dir}}`）
 - **推文包同步目标**：本地 `xwire` 数据目录 `{{grok_pack_subdir}}/YYYY-MM-DD.json`（保留 7 天，不走 Drive 镜像；迁移期旧目录 `{{legacy_grok_pack_subdir}}` 仅作只读对照，严禁新写入）
