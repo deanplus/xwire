@@ -462,11 +462,6 @@ def verify_box_preflight(
     effective_profile: dict[str, Any] | None = None
     if expected_profile is not None:
         effective_profile = expected_profile
-        exp_pname = effective_profile.get("profile")
-        if not isinstance(manifest_profile, str) or manifest_profile != exp_pname:
-            blocking_errors.append(
-                f"Manifest profile mismatch: manifest={manifest_profile!r} expected={exp_pname!r}"
-            )
     else:
         if not isinstance(manifest_profile, str) or not manifest_profile.strip():
             blocking_errors.append(
@@ -484,6 +479,24 @@ def verify_box_preflight(
                     f"from {effective_repo_root} (fail-closed): {exc}"
                 )
 
+    # Enforce exact profile identity match on BOTH explicit and default-loaded branches
+    if effective_profile is not None:
+        exp_pname = effective_profile.get("profile")
+        if not isinstance(manifest_profile, str) or manifest_profile != exp_pname:
+            blocking_errors.append(
+                f"Manifest profile mismatch: manifest={manifest_profile!r} expected={exp_pname!r} (fail-closed)"
+            )
+            effective_profile = None
+
+    # Fail closed immediately when no trusted profile anchor is available (no resolver calls, no verified items)
+    if effective_profile is None:
+        return {
+            "ok": False,
+            "verified": [],
+            "blocking_errors": blocking_errors,
+            "degraded_disclosures": degraded_disclosures,
+        }
+
     # 1. Roster integrity check (manifest metadata + authoritative profile + actual on-disk file)
     roster = manifest.get("roster")
     if (
@@ -495,15 +508,14 @@ def verify_box_preflight(
     ):
         blocking_errors.append("Manifest roster is missing or lacks a valid SHA-256")
     else:
-        roster_ok = effective_profile is not None
-        if effective_profile is not None:
-            exp_roster_rel = (effective_profile.get("paths") or {}).get("roster_file")
-            if exp_roster_rel and roster.get("source_in_repo") != exp_roster_rel:
-                blocking_errors.append(
-                    f"Manifest roster source_in_repo mismatch: manifest={roster.get('source_in_repo')!r} "
-                    f"expected={exp_roster_rel!r}"
-                )
-                roster_ok = False
+        roster_ok = True
+        exp_roster_rel = (effective_profile.get("paths") or {}).get("roster_file")
+        if exp_roster_rel and roster.get("source_in_repo") != exp_roster_rel:
+            blocking_errors.append(
+                f"Manifest roster source_in_repo mismatch: manifest={roster.get('source_in_repo')!r} "
+                f"expected={exp_roster_rel!r}"
+            )
+            roster_ok = False
         try:
             roster_abs = xwire_config.resolve_anchored_path(
                 roster["source_in_repo"], effective_repo_root, "manifest.roster.source_in_repo"
@@ -532,17 +544,16 @@ def verify_box_preflight(
     if not isinstance(prompt_meta, dict) or not _is_valid_sha256(prompt_meta.get("sha256")) or not prompt_meta.get("box_target_path"):
         blocking_errors.append("Manifest prompt metadata is incomplete or lacks a valid SHA-256")
     else:
-        prompt_target_ok = effective_profile is not None
+        prompt_target_ok = True
         p_target = str(prompt_meta["box_target_path"])
-        if effective_profile is not None:
-            box_cfg = effective_profile.get("grok_box") or {}
-            exp_prompt_filename = box_cfg.get("box_prompt_filename") or f"grok-bot-{effective_profile['profile']}.md"
-            exp_prompt_target = f"{box_cfg.get('box_workdir')}/{exp_prompt_filename}"
-            if p_target != exp_prompt_target:
-                blocking_errors.append(
-                    f"Manifest prompt box_target_path mismatch: manifest={p_target!r} expected={exp_prompt_target!r}"
-                )
-                prompt_target_ok = False
+        box_cfg = effective_profile.get("grok_box") or {}
+        exp_prompt_filename = box_cfg.get("box_prompt_filename") or f"grok-bot-{effective_profile['profile']}.md"
+        exp_prompt_target = f"{box_cfg.get('box_workdir')}/{exp_prompt_filename}"
+        if p_target != exp_prompt_target:
+            blocking_errors.append(
+                f"Manifest prompt box_target_path mismatch: manifest={p_target!r} expected={exp_prompt_target!r}"
+            )
+            prompt_target_ok = False
         if verify_prompt:
             p_expected = str(prompt_meta["sha256"])
             p_content = box_file_resolver(p_target)
@@ -569,55 +580,56 @@ def verify_box_preflight(
         if isinstance(dep, dict) and isinstance(dep.get("name"), str) and dep["name"]:
             deps_by_name[dep["name"]] = dep
 
-    if effective_profile is not None:
-        exp_deps = (effective_profile.get("grok_box") or {}).get("runtime_deps") or []
-        for exp_dep in exp_deps:
-            if not bool(exp_dep.get("required")):
-                continue
-            ename = exp_dep["name"]
-            mdep = deps_by_name.get(ename)
-            if mdep is None:
-                blocking_errors.append(f"Required runtime dependency missing from manifest: {ename}")
-            elif not bool(mdep.get("required")):
-                blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {ename}")
-            elif mdep.get("box_target_path") != exp_dep.get("box_target_path"):
+    rejected_deps: set[str] = set()
+    exp_deps = (effective_profile.get("grok_box") or {}).get("runtime_deps") or []
+    for exp_dep in exp_deps:
+        if not bool(exp_dep.get("required")):
+            continue
+        ename = exp_dep["name"]
+        mdep = deps_by_name.get(ename)
+        if mdep is None:
+            blocking_errors.append(f"Required runtime dependency missing from manifest: {ename}")
+            rejected_deps.add(ename)
+        elif not bool(mdep.get("required")):
+            blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {ename}")
+            rejected_deps.add(ename)
+        elif mdep.get("box_target_path") != exp_dep.get("box_target_path"):
+            blocking_errors.append(
+                f"Required runtime dependency box_target_path mismatch for {ename}: "
+                f"manifest={mdep.get('box_target_path')!r} expected={exp_dep.get('box_target_path')!r}"
+            )
+            rejected_deps.add(ename)
+        elif mdep.get("source_in_repo") != exp_dep.get("source_in_repo"):
+            blocking_errors.append(
+                f"Required runtime dependency source_in_repo mismatch for {ename}: "
+                f"manifest={mdep.get('source_in_repo')!r} expected={exp_dep.get('source_in_repo')!r}"
+            )
+            rejected_deps.add(ename)
+        else:
+            exp_decl = exp_dep.get("declared_sha256") or exp_dep.get("expected_sha256") or exp_dep.get("sha256")
+            if isinstance(exp_decl, str) and exp_decl.strip() and mdep.get("sha256") != exp_decl.strip().lower():
                 blocking_errors.append(
-                    f"Required runtime dependency box_target_path mismatch for {ename}: "
-                    f"manifest={mdep.get('box_target_path')!r} expected={exp_dep.get('box_target_path')!r}"
+                    f"Required runtime dependency manifest SHA-256 differs from profile for {ename}"
                 )
-            elif mdep.get("source_in_repo") != exp_dep.get("source_in_repo"):
-                blocking_errors.append(
-                    f"Required runtime dependency source_in_repo mismatch for {ename}: "
-                    f"manifest={mdep.get('source_in_repo')!r} expected={exp_dep.get('source_in_repo')!r}"
+                rejected_deps.add(ename)
+            try:
+                dep_src_abs = xwire_config.resolve_anchored_path(
+                    exp_dep["source_in_repo"], effective_repo_root, f"profile.runtime_deps[{ename}].source_in_repo"
                 )
-            else:
-                exp_decl = exp_dep.get("declared_sha256") or exp_dep.get("expected_sha256") or exp_dep.get("sha256")
-                if isinstance(exp_decl, str) and exp_decl.strip() and mdep.get("sha256") != exp_decl.strip().lower():
-                    blocking_errors.append(
-                        f"Required runtime dependency manifest SHA-256 differs from profile for {ename}"
-                    )
-                try:
-                    dep_src_abs = xwire_config.resolve_anchored_path(
-                        exp_dep["source_in_repo"], effective_repo_root, f"profile.runtime_deps[{ename}].source_in_repo"
-                    )
-                    if not dep_src_abs.is_file():
-                        blocking_errors.append(f"Required runtime dependency source missing on disk: {exp_dep['source_in_repo']}")
-                    elif _is_valid_sha256(mdep.get("sha256")):
-                        disk_dep_sha = sha256_file(dep_src_abs)
-                        if disk_dep_sha != mdep.get("sha256"):
-                            blocking_errors.append(
-                                f"Required runtime dependency SHA-256 mismatch on disk ({ename}): "
-                                f"manifest={str(mdep.get('sha256'))[:12]} actual={disk_dep_sha[:12]}"
-                            )
-                except xwire_config.ConfigError as exc:
-                    blocking_errors.append(f"Required runtime dependency path invalid on disk ({ename}): {exc}")
-    else:
-        for req_name in required_dep_names:
-            mdep = deps_by_name.get(req_name)
-            if mdep is None:
-                blocking_errors.append(f"Required runtime dependency missing from manifest: {req_name}")
-            elif not bool(mdep.get("required")):
-                blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {req_name}")
+                if not dep_src_abs.is_file():
+                    blocking_errors.append(f"Required runtime dependency source missing on disk: {exp_dep['source_in_repo']}")
+                    rejected_deps.add(ename)
+                elif _is_valid_sha256(mdep.get("sha256")):
+                    disk_dep_sha = sha256_file(dep_src_abs)
+                    if disk_dep_sha != mdep.get("sha256"):
+                        blocking_errors.append(
+                            f"Required runtime dependency SHA-256 mismatch on disk ({ename}): "
+                            f"manifest={str(mdep.get('sha256'))[:12]} actual={disk_dep_sha[:12]}"
+                        )
+                        rejected_deps.add(ename)
+            except xwire_config.ConfigError as exc:
+                blocking_errors.append(f"Required runtime dependency path invalid on disk ({ename}): {exc}")
+                rejected_deps.add(ename)
 
     for dep in deps:
         name = dep["name"]
@@ -625,6 +637,8 @@ def verify_box_preflight(
         expected = dep.get("sha256")
         declared = dep.get("declared_sha256")
         required = bool(dep.get("required"))
+        if name in rejected_deps:
+            continue
         if not _is_valid_sha256(expected):
             if required:
                 blocking_errors.append(f"Required Box dependency has invalid manifest SHA-256: {name}")

@@ -1248,7 +1248,7 @@ class TestRound2ReviewFixes(unittest.TestCase):
             # 2) Delete required process_x_pages from manifest -> must fail even without expected_profile
             m_no_req = copy.deepcopy(manifest)
             m_no_req["runtime_deps"] = [d for d in m_no_req["runtime_deps"] if d["name"] != "process_x_pages"]
-            pf_no_req = render_prompt.verify_box_preflight(m_no_req, box_file_resolver=_box_resolver)
+            pf_no_req = render_prompt.verify_box_preflight(m_no_req, box_file_resolver=_box_resolver, repo_root=root)
             self.assertFalse(pf_no_req["ok"])
             self.assertTrue(any("process_x_pages" in e for e in pf_no_req["blocking_errors"]))
 
@@ -1374,11 +1374,36 @@ class TestRound3ReviewFixes(unittest.TestCase):
                 self.assertFalse(pf_drop_cl["ok"])
                 self.assertTrue(any("check_links" in e for e in pf_drop_cl["blocking_errors"]))
 
-                # 5) Missing authoritative profile YAML -> default entry MUST fail closed
+                # 5) Downgraded required dep must NOT appear in verified
+                m_downgraded = copy.deepcopy(manifest)
+                for d in m_downgraded["runtime_deps"]:
+                    if d["name"] == "check_links":
+                        d["required"] = False
+                pf_down = render_prompt.verify_box_preflight(m_downgraded, _box_resolver)
+                self.assertFalse(pf_down["ok"])
+                self.assertNotIn("check_links", pf_down["verified"])
+                self.assertTrue(any("downgraded" in e for e in pf_down["blocking_errors"]))
+
+                # 6) Default-loaded YAML internal profile != manifest.profile -> fail-closed early return, 0 resolver calls
+                resolver_calls = []
+                def _counting_resolver(bp: str) -> bytes | None:
+                    resolver_calls.append(bp)
+                    return _box_resolver(bp)
+                raw_mismatch = copy.deepcopy(raw)
+                raw_mismatch["profile"] = "other_fixture"
+                profile_yml.write_text(yaml.safe_dump(raw_mismatch, sort_keys=False), encoding="utf-8")
+                pf_id_mismatch = render_prompt.verify_box_preflight(manifest, _counting_resolver)
+                self.assertFalse(pf_id_mismatch["ok"])
+                self.assertEqual(pf_id_mismatch["verified"], [])
+                self.assertEqual(resolver_calls, [])
+                self.assertTrue(any("Manifest profile mismatch" in e for e in pf_id_mismatch["blocking_errors"]))
+
+                # 7) Missing authoritative profile YAML -> fail-closed early return, 0 resolver calls
                 profile_yml.unlink()
-                pf_no_prof = render_prompt.verify_box_preflight(manifest, _box_resolver)
+                pf_no_prof = render_prompt.verify_box_preflight(manifest, _counting_resolver)
                 self.assertFalse(pf_no_prof["ok"])
-                self.assertNotIn("roster", pf_no_prof["verified"])
+                self.assertEqual(pf_no_prof["verified"], [])
+                self.assertEqual(resolver_calls, [])
                 self.assertTrue(any("fail-closed" in e for e in pf_no_prof["blocking_errors"]))
 
 
