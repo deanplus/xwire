@@ -21,7 +21,7 @@
 - **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，对照 Box 端配套清单 `{{manifest_box_target_path}}` 核验全部 `runtime_deps` 脚本文件存在且 SHA-256 匹配：
   - 标记 `required: true` 的脚本若缺失或哈希不匹配，**立即失败阻断**，绝不误报通过；
   - 标记 `required: false` 的脚本若缺失，按配置的 `fallback_policy` 降级并在文末如实披露受限项（无法核验的条目须删除，禁止把工具不可用写成已校验）。
-- **固定运行 `process_x_pages.py`**：原始页落盘后统一运行 `process_x_pages.py` 完成去重、按 `[S, T)` 滤窗、排除误混入的回复与纯转推{{hourly_reconciliation_b3_note}}、低互动折叠（按需显式传 `--heavy-authors`）与 `--export-bundle` 推文包生成（可按需传 `--prev-cutoff`、`--incomplete-group`、`--unrecoverable-gap` 或 `--run-status` 准确记录上期截止与覆盖度）。**CLI 传参契约**：多个页面路径合并跟在同一个 `--list` / `--site` / `--byids` / `--counts` 标志之后，并传 `--list-tag {{list_tag_prefix}}`；运行后核对 `summary.json` 的 `groups` 覆盖全部计划组。
+- **固定运行 `process_x_pages.py`**：原始页落盘后统一运行 `process_x_pages.py` 完成去重、按 `[S, T)` 滤窗、排除误混入的回复与纯转推{{hourly_reconciliation_b3_note}}、低互动折叠（按需显式传 `--heavy-authors`）与 `--export-bundle` 推文包生成（可按需传 `--prev-cutoff`、`--incomplete-group`、`--unrecoverable-gap` 或 `--run-status` 准确记录上期截止与覆盖度）。**CLI 传参契约**：多个页面路径合并跟在同一个 `--list` / `--site` / `--byids` / `--counts` 标志之后，并显式传 `--profile {{profile}} --list-tag {{list_tag_prefix}}`；运行后核对 `summary.json` 的 `groups` 覆盖全部计划组。
 - **只读精简阅读稿**：写日报优先读取 `digest.md`，仅在定点核验全文时回查 `tweets.json`，不再临场编写临时合并统计脚本。
 
 ## B4. 证据溯源、去重与口径

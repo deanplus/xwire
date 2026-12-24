@@ -1534,6 +1534,7 @@ class TestGrokPreflightFixes(unittest.TestCase):
             text_true = Path(res_true["prompt_path"]).read_text(encoding="utf-8")
             self.assertIn("/home/box/demo-daily/manifest-demo_reconcile.json", text_true)
             self.assertIn("本配置要求按小时计数对账", text_true)
+            self.assertIn("--profile demo_reconcile", text_true)
 
             raw_false = copy.deepcopy(raw)
             raw_false["profile"] = "demo_norec"
@@ -1548,6 +1549,30 @@ class TestGrokPreflightFixes(unittest.TestCase):
             text_false = Path(res_false["prompt_path"]).read_text(encoding="utf-8")
             self.assertIn("/home/box/demo-daily/manifest-demo_norec.json", text_false)
             self.assertIn("本配置不要求按小时计数对账", text_false)
+            self.assertIn("--profile demo_norec", text_false)
+
+    def test_check_links_accepts_multiple_asset_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a1 = root / "page1.json"
+            a2 = root / "page2.json"
+            a1.write_text(json.dumps({"data": [{"id": "92001", "text": "one"}]}), encoding="utf-8")
+            a2.write_text(json.dumps({"data": [{"id": "92002", "text": "two"}]}), encoding="utf-8")
+            brief = root / "brief.md"
+            brief.write_text(
+                f"See {_X_SCHEME}/alice/status/92001 and {_X_SCHEME}/bob/status/92002\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, str(BOX_TOOLS_DIR / "check_links.py"), str(brief), str(a1), str(a2)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["unique_status_ids"], 2)
 
 
 if __name__ == "__main__":

@@ -46,18 +46,21 @@ def _walk_ids(obj: object, ids: set[str]) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 2:
-        sys.exit("Usage: check_links.py <brief.md> <assets_dir>")
+    if len(args) < 2:
+        sys.exit("Usage: check_links.py <brief.md> <assets_dir_or_file...>")
     brief_path = Path(args[0])
-    assets_dir = Path(args[1])
     if not brief_path.is_file():
         sys.exit(f"Brief file not found: {brief_path}")
-    if not assets_dir.exists():
-        sys.exit(f"Assets directory not found: {assets_dir}")
+
+    known_ids: set[str] = set()
+    for target in args[1:]:
+        p = Path(target)
+        if not p.exists():
+            sys.exit(f"Asset path not found: {p}")
+        known_ids.update(collect_asset_ids(p))
 
     brief_text = brief_path.read_text(encoding="utf-8")
     brief_ids = STATUS_ID_RE.findall(brief_text)
-    known_ids = collect_asset_ids(assets_dir)
 
     missing = sorted({tid for tid in brief_ids if tid not in known_ids})
     result = {
