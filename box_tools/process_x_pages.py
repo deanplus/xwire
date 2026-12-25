@@ -77,30 +77,105 @@ def _extract_tweets(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _classify_page_payload(payload: Any) -> tuple[bool, str | None]:
+def _parse_optional_token(raw: Any, field_name: str) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None, f"blank_{field_name}"
+        return s, None
+    return None, f"invalid_{field_name}_type"
+
+
+def _is_valid_raw_record(item: Any, *, require_created_at: bool = True) -> bool:
+    if not isinstance(item, dict):
+        return False
+    tid = str(item.get("id") or "").strip()
+    if not tid or not tid.isdigit():
+        return False
+    if require_created_at:
+        created_raw = str(item.get("created_at") or item.get("created_at_utc") or "").strip()
+        if not created_raw:
+            return False
+        try:
+            parse_iso_utc(created_raw)
+        except ValueError:
+            return False
+    return True
+
+
+def _classify_page_payload(payload: Any, *, require_created_at: bool = True) -> tuple[bool, str | None]:
     """Validate whether a response payload satisfies known X response contracts with no errors.
 
     Returns (is_valid_complete_page, error_reason).
-    Partial valid tweets inside a mixed data+errors payload are still ingested by callers,
+    Partial valid tweets inside a malformed/mixed payload are still ingested by callers,
     but the page itself cannot prove complete coverage (fails closed to partial).
     """
     if isinstance(payload, list):
-        if all(isinstance(x, dict) for x in payload):
-            return True, None
-        return False, "malformed_list_payload"
+        for item in payload:
+            if not _is_valid_raw_record(item, require_created_at=require_created_at):
+                return False, "malformed_list_record"
+        return True, None
     if not isinstance(payload, dict):
         return False, "non_object_payload"
     if payload.get("errors") or payload.get("error"):
         return False, "payload_contains_errors"
     status = payload.get("status")
-    if isinstance(status, int) and status >= 400:
+    if isinstance(status, int) and not isinstance(status, bool) and status >= 400:
         return False, f"http_status_{status}"
-    if isinstance(payload.get("data"), list) or isinstance(payload.get("tweets"), list):
-        return True, None
+
     meta = payload.get("meta")
-    if isinstance(meta, dict) and meta.get("result_count") == 0:
-        return True, None
-    return False, "unknown_or_empty_payload_contract"
+    if meta is not None and not isinstance(meta, dict):
+        return False, "invalid_meta_type"
+    meta_dict = meta if isinstance(meta, dict) else {}
+
+    if "next_token" in meta_dict:
+        _, tok_err = _parse_optional_token(meta_dict.get("next_token"), "next_token")
+        if tok_err:
+            return False, tok_err
+    if "pagination_token" in payload:
+        _, ptok_err = _parse_optional_token(payload.get("pagination_token"), "pagination_token")
+        if ptok_err:
+            return False, ptok_err
+    if "pagination_token" in meta_dict:
+        _, mptok_err = _parse_optional_token(meta_dict.get("pagination_token"), "pagination_token")
+        if mptok_err:
+            return False, mptok_err
+
+    raw_records_opt: list[Any] | None = None
+    if "data" in payload:
+        val = payload.get("data")
+        if not isinstance(val, list):
+            return False, "invalid_data_type"
+        raw_records_opt = val
+    elif "tweets" in payload:
+        val = payload.get("tweets")
+        if not isinstance(val, list):
+            return False, "invalid_tweets_type"
+        raw_records_opt = val
+    elif (
+        "result_count" in meta_dict
+        and not isinstance(meta_dict.get("result_count"), bool)
+        and meta_dict.get("result_count") == 0
+    ):
+        raw_records_opt = []
+
+    if raw_records_opt is None:
+        return False, "unknown_or_empty_payload_contract"
+
+    if "result_count" in meta_dict and meta_dict.get("result_count") is not None:
+        rc = meta_dict.get("result_count")
+        if not isinstance(rc, int) or isinstance(rc, bool) or rc < 0:
+            return False, "invalid_result_count"
+        if rc != len(raw_records_opt):
+            return False, f"result_count_mismatch:{rc}!={len(raw_records_opt)}"
+
+    for item in raw_records_opt:
+        if not _is_valid_raw_record(item, require_created_at=require_created_at):
+            return False, "malformed_record_item"
+
+    return True, None
 
 
 def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
@@ -358,16 +433,20 @@ def main(argv: list[str] | None = None) -> None:
         st["pages"] += 1
         meta = payload.get("meta") if isinstance(payload, dict) and isinstance(payload.get("meta"), dict) else {}
         next_token_raw = meta.get("next_token")
-        next_token = next_token_raw.strip() if isinstance(next_token_raw, str) and next_token_raw.strip() else None
+        next_token, next_tok_err = _parse_optional_token(next_token_raw, "next_token")
         has_next_token = bool(next_token)
         if has_next_token:
             st["pages_with_next_token"] += 1
-        req_token_raw = (
-            (payload.get("pagination_token") if isinstance(payload, dict) else None)
-            or meta.get("pagination_token")
-        )
-        pagination_token = req_token_raw.strip() if isinstance(req_token_raw, str) and req_token_raw.strip() else None
-        is_valid_page, payload_err = _classify_page_payload(payload)
+        req_token_raw = None
+        if isinstance(payload, dict) and payload.get("pagination_token") is not None:
+            req_token_raw = payload.get("pagination_token")
+        elif meta.get("pagination_token") is not None:
+            req_token_raw = meta.get("pagination_token")
+        pagination_token, pag_tok_err = _parse_optional_token(req_token_raw, "pagination_token")
+        is_valid_page, payload_err = _classify_page_payload(payload, require_created_at=(tag != "by_ids"))
+        if is_valid_page and (next_tok_err or pag_tok_err):
+            is_valid_page = False
+            payload_err = next_tok_err or pag_tok_err
         is_err_page = not is_valid_page
         if is_err_page:
             st["error_pages"] += 1
@@ -465,6 +544,9 @@ def main(argv: list[str] | None = None) -> None:
                     gap_reasons.append(f"non_contiguous_pages:{page_nums}")
                 else:
                     sequence_ok = True
+                    if ordered[0].get("pagination_token"):
+                        sequence_ok = False
+                        gap_reasons.append("starting_page_has_pagination_token")
                     for prev_p, cur_p in zip(ordered, ordered[1:]):
                         if not prev_p["has_next_token"]:
                             sequence_ok = False

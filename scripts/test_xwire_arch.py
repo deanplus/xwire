@@ -2194,5 +2194,141 @@ class TestPostCutoverRound3ReviewFixes(unittest.TestCase):
             self.assertEqual([t["id"] for t in bdoc["tweets"]], ["96101"])
 
 
+class TestPostCutoverRound4ReviewFixes(unittest.TestCase):
+    """Regression tests for strict payload & cursor contract (5 negative cases + positive control)."""
+
+    def _run_case(self, root: Path, name: str, p1_doc: dict, p2_doc: dict | None = None, *, p1_name: str = "s_p1.json", p2_name: str = "s_p2.json"):
+        d = root / name
+        d.mkdir(parents=True, exist_ok=True)
+        p1 = d / p1_name
+        p1.write_text(json.dumps(p1_doc), encoding="utf-8")
+        pages = [str(p1)]
+        if p2_doc is not None:
+            p2 = d / p2_name
+            p2.write_text(json.dumps(p2_doc), encoding="utf-8")
+            pages.append(str(p2))
+        out_dir = d / "out"
+        bundle = d / "bundle.json"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                "--profile", "ai",
+                "--list-tag", "ai_list",
+                "--list", *pages,
+                "--start", "2026-12-22T00:00:00Z",
+                "--end", "2026-12-23T00:00:00Z",
+                "--out", str(out_dir),
+                "--export-bundle", str(bundle),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"{name}: {proc.stderr}")
+        return json.loads(bundle.read_text(encoding="utf-8")), json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+
+    def test_five_fail_closed_cases_and_positive_control(self) -> None:
+        valid_p1 = {
+            "data": [
+                {
+                    "id": "97001",
+                    "author_id": "10",
+                    "created_at": "2026-12-22T05:00:00Z",
+                    "text": "Valid tweet p1",
+                }
+            ],
+            "includes": {"users": [{"id": "10", "username": "alice"}]},
+            "meta": {"result_count": 1, "next_token": "tok_p2"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # (1) List element is null
+            b1, _ = self._run_case(root, "c1_null_elem", valid_p1, {"data": [None], "meta": {"result_count": 1}})
+            self.assertEqual(b1["run_status"], "partial")
+            self.assertIn("ai_list", b1["coverage"]["incomplete_groups"])
+            self.assertEqual([t["id"] for t in b1["tweets"]], ["97001"])
+
+            # (2) Unidentifiable record mixed with valid tweet -> preserves valid tweet, marks partial
+            b2, _ = self._run_case(
+                root,
+                "c2_unidentified",
+                valid_p1,
+                {
+                    "data": [
+                        {"text": "unidentified"},
+                        {"id": "97002", "author_id": "10", "created_at": "2026-12-22T06:00:00Z", "text": "Valid tweet p2"},
+                    ],
+                    "includes": {"users": [{"id": "10", "username": "alice"}]},
+                    "meta": {"result_count": 2},
+                },
+            )
+            self.assertEqual(b2["run_status"], "partial")
+            self.assertIn("ai_list", b2["coverage"]["incomplete_groups"])
+            self.assertEqual({t["id"] for t in b2["tweets"]}, {"97001", "97002"})
+
+            # (3) meta.result_count contradicts raw record count
+            b3, _ = self._run_case(root, "c3_count_mismatch", valid_p1, {"data": [], "meta": {"result_count": 2}})
+            self.assertEqual(b3["run_status"], "partial")
+            self.assertIn("ai_list", b3["coverage"]["incomplete_groups"])
+
+            # (4) Non-string next_token (123) on terminal page
+            b4, _ = self._run_case(
+                root,
+                "c4_non_str_next_token",
+                valid_p1,
+                {
+                    "data": [
+                        {"id": "97003", "author_id": "10", "created_at": "2026-12-22T07:00:00Z", "text": "Valid tweet p2"},
+                    ],
+                    "includes": {"users": [{"id": "10", "username": "alice"}]},
+                    "meta": {"result_count": 1, "next_token": 123},
+                },
+            )
+            self.assertEqual(b4["run_status"], "partial")
+            self.assertIn("ai_list", b4["coverage"]["incomplete_groups"])
+            self.assertEqual({t["id"] for t in b4["tweets"]}, {"97001", "97003"})
+
+            # (5) Starting page p1 carries pagination_token (missing prefix)
+            p1_with_cursor = {
+                "data": [
+                    {"id": "97004", "author_id": "10", "created_at": "2026-12-22T08:00:00Z", "text": "Skipped prefix tweet"},
+                ],
+                "includes": {"users": [{"id": "10", "username": "alice"}]},
+                "pagination_token": "tok_skipped_prefix",
+                "meta": {"result_count": 1},
+            }
+            b5, s5 = self._run_case(root, "c5_p1_with_cursor", p1_with_cursor)
+            self.assertEqual(b5["run_status"], "partial")
+            self.assertIn("ai_list", b5["coverage"]["incomplete_groups"])
+            self.assertIn("starting_page_has_pagination_token", s5["groups"]["ai_list"]["chains"]["s"]["gap_reasons"])
+
+            # Positive control: valid p1 -> p2 with matching cursor, reply/RT filter drop, out-of-window drop
+            b_ok, s_ok = self._run_case(
+                root,
+                "pos_ok",
+                {
+                    "data": [
+                        {"id": "97101", "author_id": "10", "created_at": "2026-12-22T05:00:00Z", "text": "In-window original"},
+                        {"id": "97102", "author_id": "10", "created_at": "2026-12-22T05:30:00Z", "text": "RT @someone: pure rt"},
+                        {"id": "97103", "author_id": "10", "created_at": "2026-12-21T20:00:00Z", "text": "Out-of-window valid tweet"},
+                    ],
+                    "includes": {"users": [{"id": "10", "username": "alice"}]},
+                    "meta": {"result_count": 3, "next_token": "tok_p2"},
+                },
+                {
+                    "data": [],
+                    "pagination_token": "tok_p2",
+                    "meta": {"result_count": 0},
+                },
+            )
+            self.assertEqual(b_ok["run_status"], "complete")
+            self.assertEqual(b_ok["coverage"]["incomplete_groups"], [])
+            self.assertEqual([t["id"] for t in b_ok["tweets"]], ["97101"])
+            self.assertEqual(s_ok["groups"]["ai_list"]["reply_rt_dropped"], 1)
+            self.assertEqual(s_ok["groups"]["ai_list"]["out_of_window_dropped"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
