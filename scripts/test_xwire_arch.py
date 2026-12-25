@@ -3445,6 +3445,163 @@ class TestFullReviewFixesWS1toWS4(unittest.TestCase):
             self.assertTrue(r_corrupt["drift_detected"])
             self.assertEqual(r_corrupt["reason"], "invalid_baseline")
 
+    def test_main_list_exhausted_monotonicity(self) -> None:
+        """Real cmd_fetch + paginate_recent_search + CostLedger regression for B1 R2 edge:
+        a verified official empty/complete main-list snapshot must not be replaced by an
+        unfinished (max_pages_reached / search-only) rerun, while normal exhaustive complete/empty
+        reruns and intentional 1-page relevancy search sampling remain allowed.
+        """
+        orig_profiles = dict(xurl_daily.PROFILES)
+        orig_proj = xurl_daily.PROJECT_ROOT
+        orig_data = xurl_daily.DATA_ROOT
+        orig_exp_wiki = xurl_daily._EXPLICIT_WIKI_ROOT
+        orig_cache = xurl_daily.DEFAULT_SHARED_CACHE
+
+        def _restore():
+            xurl_daily.PROFILES.clear()
+            xurl_daily.PROFILES.update(orig_profiles)
+            xurl_daily.PROJECT_ROOT = orig_proj
+            xurl_daily.DATA_ROOT = orig_data
+            xurl_daily._EXPLICIT_WIKI_ROOT = orig_exp_wiki
+            xurl_daily.DEFAULT_SHARED_CACHE = orig_cache
+
+        self.addCleanup(_restore)
+
+        now = dt.datetime(2026, 12, 23, 9, 0, tzinfo=xurl_daily.TZ_BJ)
+        tw1 = {
+            "id": "900000000000000001",
+            "author_id": "1001",
+            "created_at": "2026-12-22T23:30:00Z",
+            "text": "main list tweet 1",
+            "public_metrics": {"like_count": 5, "retweet_count": 1, "reply_count": 0, "quote_count": 0},
+        }
+        tw2 = {
+            "id": "900000000000000002",
+            "author_id": "1002",
+            "created_at": "2026-12-22T23:45:00Z",
+            "text": "relevancy search tweet 2",
+            "public_metrics": {"like_count": 9, "retweet_count": 2, "reply_count": 0, "quote_count": 0},
+        }
+        empty_page = {"meta": {"result_count": 0}}
+        trunc_page = {"data": [tw1], "meta": {"result_count": 1, "next_token": "tok_more_1"}}
+        done_page = {"data": [tw1], "meta": {"result_count": 1}}
+        rel_trunc_page = {"data": [tw2], "meta": {"result_count": 1, "next_token": "tok_rel_more"}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xurl_daily.use_fixture_profiles(data_root=root / "data", wiki_root=root / "wiki")
+            out_zero = root / "zero_ctrl"
+            cache_zero = root / "cache_zero.json"
+
+            with mock.patch.dict(os.environ, {"XURL_APP_UTC_BUDGET_USD": "", "XURL_NO_FX": "1"}), \
+                    mock.patch.object(xurl_daily, "_credit_window", side_effect=lambda *a: contextlib.nullcontext()), \
+                    mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "shared" / "sh.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="xurl"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_daily, "_call_xurl", return_value=empty_page) as call_xurl, \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                # 1. Zero-row control baseline: 08:00 exhausted empty official snapshot
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "xurl",
+                    "--list-max-pages", "1", "--no-fx", "--resolve-authors", "none",
+                    "--cutoff", "2026-12-23 08:00:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                    "--out-dir", str(out_zero), "--cache-file", str(cache_zero), "--no-seed-local",
+                ])
+                orig_manifest_bytes = (out_zero / "manifest.json").read_bytes()
+                orig_tweets_bytes = (out_zero / "tweets_merged.json").read_bytes()
+                m0 = json.loads(orig_manifest_bytes)
+                self.assertEqual(m0["run_status"], "empty")
+                self.assertEqual(m0["merged_unique_tweets"], 0)
+
+                # 2. 08:01 max_pages_reached partial rerun MUST be PROTECTED (exit 1, official pair preserved, partial sidecar written)
+                call_xurl.return_value = trunc_page
+                with self.assertRaises(SystemExit) as cm_trunc:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "xurl",
+                        "--list-max-pages", "1", "--no-fx", "--resolve-authors", "none",
+                        "--cutoff", "2026-12-23 08:01:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                        "--out-dir", str(out_zero), "--cache-file", str(cache_zero), "--no-seed-local",
+                    ])
+                self.assertEqual(cm_trunc.exception.code, 1)
+                self.assertEqual((out_zero / "manifest.json").read_bytes(), orig_manifest_bytes)
+                self.assertEqual((out_zero / "tweets_merged.json").read_bytes(), orig_tweets_bytes)
+                self.assertTrue((out_zero / "manifest.partial.json").exists())
+                self.assertTrue((out_zero / "tweets_merged.partial.json").exists())
+                mp = json.loads((out_zero / "manifest.partial.json").read_text(encoding="utf-8"))
+                self.assertEqual(mp["run_status"], "partial")
+                self.assertEqual(mp["groups"][0]["stop_reason"], "max_pages_reached")
+
+                # 3. 08:01 search-only rerun (omitting main list) MUST also be PROTECTED
+                call_xurl.return_value = done_page
+                with self.assertRaises(SystemExit) as cm_so:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "search-only", "--list-backend", "xurl",
+                        "--no-fx", "--resolve-authors", "none",
+                        "--cutoff", "2026-12-23 08:01:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                        "--out-dir", str(out_zero), "--cache-file", str(cache_zero), "--no-seed-local",
+                    ])
+                self.assertEqual(cm_so.exception.code, 1)
+                self.assertEqual((out_zero / "manifest.json").read_bytes(), orig_manifest_bytes)
+
+                # 4. 08:02 normal exhaustive empty replacement MUST succeed (exit 0, still empty)
+                call_xurl.return_value = empty_page
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "xurl",
+                    "--list-max-pages", "1", "--no-fx", "--resolve-authors", "none",
+                    "--cutoff", "2026-12-23 08:02:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                    "--out-dir", str(out_zero), "--cache-file", str(cache_zero), "--no-seed-local",
+                ])
+                m2 = json.loads((out_zero / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(m2["run_status"], "empty")
+                self.assertEqual(m2["cutoff_bj"], "2026-12-23T08:02:00+08:00")
+
+                # 5. 08:03 full mode where main list is exhausted empty AND relevancy search groups hit 1-page next_token MUST succeed
+                call_xurl.side_effect = lambda url, **kw: rel_trunc_page if "relevancy" in url else empty_page
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "full", "--list-backend", "xurl",
+                    "--no-fx", "--resolve-authors", "none",
+                    "--cutoff", "2026-12-23 08:03:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                    "--out-dir", str(out_zero), "--cache-file", str(cache_zero), "--no-seed-local",
+                ])
+                m3 = json.loads((out_zero / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(m3["cutoff_bj"], "2026-12-23T08:03:00+08:00")
+                self.assertEqual(m3["merged_unique_tweets"], 1)
+
+                # 6. Separate zero-row -> exhaustive nonempty complete replacement & nonempty -> truncated partial control
+                out_ne = root / "nonempty_ctrl"
+                cache_ne = root / "cache_ne.json"
+                call_xurl.side_effect = None
+                call_xurl.return_value = empty_page
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "xurl",
+                    "--list-max-pages", "1", "--no-fx", "--resolve-authors", "none",
+                    "--cutoff", "2026-12-23 08:00:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                    "--out-dir", str(out_ne), "--cache-file", str(cache_ne), "--no-seed-local",
+                ])
+                call_xurl.return_value = done_page
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "xurl",
+                    "--list-max-pages", "1", "--no-fx", "--resolve-authors", "none",
+                    "--cutoff", "2026-12-23 08:01:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                    "--out-dir", str(out_ne), "--cache-file", str(cache_ne), "--no-seed-local",
+                ])
+                ne_orig_bytes = (out_ne / "manifest.json").read_bytes()
+                m_ne = json.loads(ne_orig_bytes)
+                self.assertEqual(m_ne["run_status"], "complete")
+                self.assertEqual(m_ne["merged_unique_tweets"], 1)
+
+                call_xurl.return_value = trunc_page
+                with self.assertRaises(SystemExit) as cm_ne_trunc:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "xurl",
+                        "--list-max-pages", "1", "--no-fx", "--resolve-authors", "none",
+                        "--cutoff", "2026-12-23 08:02:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                        "--out-dir", str(out_ne), "--cache-file", str(cache_ne), "--no-seed-local",
+                    ])
+                self.assertEqual(cm_ne_trunc.exception.code, 1)
+                self.assertEqual((out_ne / "manifest.json").read_bytes(), ne_orig_bytes)
+                self.assertTrue((out_ne / "manifest.partial.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

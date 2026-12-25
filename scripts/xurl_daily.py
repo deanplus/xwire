@@ -4705,13 +4705,58 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         }
 
         # AI relevancy samples legitimately stop after one page. Only the main
-        # list is required to be exhaustive. Gap windows can expire naturally.
+        # list (and any fx-hybrid main-list fallback batches) is required to be
+        # exhaustive. Gap windows can expire naturally.
         main_tag = f"{list_prefix}_main"
+        fx_fallback_prefix = f"{list_prefix}_fx_fallback_"
+
+        def _is_exhausted_group(g: Any) -> bool:
+            return (
+                isinstance(g, dict)
+                and g.get("status") in ("complete", "empty")
+                and not bool(g.get("has_more_token"))
+                and int(g.get("malformed_count") or 0) == 0
+                and int(g.get("partial_errors_count") or 0) == 0
+                and int(g.get("contract_error_handles_count") or 0) == 0
+                and not bool(g.get("fallback_cap_exceeded"))
+                and not bool(g.get("partial_roster_override"))
+            )
+
         prior_groups = (prev_manifest_obj or {}).get("fetch_groups") or (prev_manifest_obj or {}).get("groups", [])
-        had_list = any(g.get("tag") == main_tag and g.get("raw_count", 0) for g in prior_groups)
-        full_list = any(g.get("tag") == main_tag and g.get("status") == "complete"
-                        and g.get("raw_count", 0) and not g.get("has_more_token")
-                        for g in fresh_results)
+        prior_main_groups = [
+            g for g in prior_groups
+            if isinstance(g, dict) and g.get("tag") == main_tag
+        ]
+        prior_fb_groups = [
+            g for g in prior_groups
+            if isinstance(g, dict) and str(g.get("tag", "")).startswith(fx_fallback_prefix)
+        ]
+        prior_main_exhausted = bool(prior_main_groups) and all(
+            _is_exhausted_group(g) for g in prior_main_groups + prior_fb_groups
+        )
+        fresh_main_groups = [
+            g for g in fresh_results
+            if isinstance(g, dict) and g.get("tag") == main_tag
+        ]
+        fresh_fb_groups = [
+            g for g in fresh_results
+            if isinstance(g, dict) and str(g.get("tag", "")).startswith(fx_fallback_prefix)
+        ]
+        fresh_main_exhausted = bool(fresh_main_groups) and all(
+            _is_exhausted_group(g) for g in fresh_main_groups + fresh_fb_groups
+        )
+        had_list = any(
+            isinstance(g, dict) and g.get("tag") == main_tag and g.get("raw_count", 0)
+            for g in prior_groups
+        )
+        full_list = any(
+            isinstance(g, dict)
+            and g.get("tag") == main_tag
+            and g.get("status") == "complete"
+            and g.get("raw_count", 0)
+            and _is_exhausted_group(g)
+            for g in fresh_results
+        ) and all(_is_exhausted_group(g) for g in fresh_fb_groups)
         has_prior_published = prev_manifest_obj is not None
         prior_had_nonempty = prev_valid_count > 0
         if (
@@ -4720,6 +4765,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 degraded_any
                 or (prior_had_nonempty and not merged)
                 or (had_list and not full_list)
+                or (prior_main_exhausted and not fresh_main_exhausted)
             )
         ) or (not has_prior_published and has_abort_signal):
             reason_tag = "degraded_rerun" if has_prior_published else "aborted_partial_first_run"
