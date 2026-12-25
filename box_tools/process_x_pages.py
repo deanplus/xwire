@@ -9,7 +9,6 @@ CLI contract:
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import datetime as dt
 import json
 import os
@@ -32,6 +31,37 @@ def parse_iso_utc(raw: str) -> dt.datetime:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
     return parsed.astimezone(dt.timezone.utc)
+
+
+def _parse_tz_aware_utc(raw: Any) -> dt.datetime | None:
+    """Strictly parse an ISO timestamp with explicit timezone into UTC (rejects naive strings)."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s.replace(" ", "T"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _canonical_utc_hour_spans(
+    start_dt: dt.datetime, end_dt: dt.datetime
+) -> list[tuple[dt.datetime, dt.datetime]]:
+    """Build the unique canonical clipped UTC-hour partition of [start_dt, end_dt)."""
+    spans: list[tuple[dt.datetime, dt.datetime]] = []
+    h = start_dt.replace(minute=0, second=0, microsecond=0)
+    while h < end_dt:
+        s = max(start_dt, h)
+        e = min(end_dt, h + dt.timedelta(hours=1))
+        if s < e:
+            spans.append((s, e))
+        h = h + dt.timedelta(hours=1)
+    return spans
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -182,6 +212,10 @@ def _classify_page_payload(payload: Any, *, require_created_at: bool = True) -> 
     return True, None
 
 
+def _valid_page_num(v: Any) -> int | None:
+    return v if (isinstance(v, int) and not isinstance(v, bool) and v >= 1) else None
+
+
 def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
     """Identify the pagination chain/slice and 1-based page index for a page file.
 
@@ -196,9 +230,10 @@ def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
             or meta.get("slice_id")
             or meta.get("chain_id")
         )
-        explicit_page = payload.get("page_num") if isinstance(payload.get("page_num"), int) else meta.get("page_num")
+        raw_page = payload.get("page_num") if payload.get("page_num") is not None else meta.get("page_num")
+        explicit_page = _valid_page_num(raw_page)
         if isinstance(explicit_chain, str) and explicit_chain.strip():
-            return explicit_chain.strip(), explicit_page if isinstance(explicit_page, int) else None
+            return explicit_chain.strip(), explicit_page
 
     stem = path.stem
     m = _PAGE_SUFFIX_EXPLICIT_RE.match(stem)
@@ -414,7 +449,7 @@ def main(argv: list[str] | None = None) -> None:
     has_note_tweet_ids: set[str] = set()
     group_stats: dict[str, dict[str, Any]] = {}
     group_chains: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    list_hourly: Counter[str] = Counter()
+    list_tweet_times: dict[str, dt.datetime] = {}
 
     for cli_idx, (tag, path, enforce_filter) in enumerate(sources):
         st = group_stats.setdefault(
@@ -508,10 +543,10 @@ def main(argv: list[str] | None = None) -> None:
                 st["out_of_window_dropped"] += 1
                 continue
             st["raw_count"] += 1
-            if tag == list_tag:
-                list_hourly[ts.strftime("%Y-%m-%dT%H:00:00Z")] += 1
-
             tid = norm["id"]
+            if tag == list_tag and tid not in list_tweet_times:
+                list_tweet_times[tid] = ts
+
             if tid not in by_id:
                 by_id[tid] = norm
                 if inc_has_note:
@@ -590,37 +625,120 @@ def main(argv: list[str] | None = None) -> None:
         if group_incomplete:
             auto_incomplete_groups.append(tag)
 
+    if "by_ids" in group_stats and int(group_stats["by_ids"].get("error_pages") or 0) > 0:
+        auto_incomplete_groups.append("by_ids")
+
     merged = sorted(by_id.values(), key=lambda x: (x["created_at_utc"], x["id"]), reverse=True)
 
     counts_reconciliation: dict[str, Any] = {}
     counts_paths = [Path(p) for p in _flatten(args.counts_pages)]
     if counts_paths:
-        bucket_by_span: dict[tuple[str, str], tuple[str, int]] = {}
+        expected_spans = _canonical_utc_hour_spans(start_dt, end_dt)
+        expected_spans_set = set(expected_spans)
+        observed_counts: dict[tuple[dt.datetime, dt.datetime], int] = {}
+        counts_errors: list[str] = []
+        out_of_window_buckets = 0
+
         for counts_path in counts_paths:
             if not counts_path.exists():
                 sys.exit(f"Counts file not found: {counts_path}")
-            c_payload = json.loads(counts_path.read_text(encoding="utf-8"))
-            for row in c_payload.get("data", []) if isinstance(c_payload, dict) else []:
-                if isinstance(row, dict) and row.get("start"):
-                    st_dt = parse_iso_utc(str(row["start"]))
-                    st_iso = st_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-                    en_raw = row.get("end")
-                    en_iso = parse_iso_utc(str(en_raw)).strftime("%Y-%m-%dT%H:%M:%SZ") if en_raw else ""
-                    hr = st_dt.strftime("%Y-%m-%dT%H:00:00Z")
-                    bucket_by_span[(st_iso, en_iso)] = (hr, int(row.get("tweet_count") or 0))
-        expected_hourly: dict[str, int] = {}
-        for hr, cnt in bucket_by_span.values():
-            expected_hourly[hr] = expected_hourly.get(hr, 0) + cnt
-        diffs = {}
-        for hr in sorted(set(expected_hourly) | set(list_hourly)):
-            exp = expected_hourly.get(hr, 0)
-            got = list_hourly.get(hr, 0)
+            try:
+                c_payload = json.loads(counts_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                counts_errors.append(f"counts_invalid_json:{counts_path.name}:{exc}")
+                continue
+            if not isinstance(c_payload, dict):
+                counts_errors.append(f"counts_non_object_payload:{counts_path.name}")
+                continue
+            if c_payload.get("errors") or c_payload.get("error"):
+                counts_errors.append(f"counts_payload_errors:{counts_path.name}")
+            c_status = c_payload.get("status")
+            if isinstance(c_status, int) and not isinstance(c_status, bool) and c_status >= 400:
+                counts_errors.append(f"counts_http_status_{c_status}:{counts_path.name}")
+            c_meta = c_payload.get("meta")
+            if c_meta is not None:
+                if not isinstance(c_meta, dict):
+                    counts_errors.append(f"counts_invalid_meta:{counts_path.name}")
+                elif "next_token" in c_meta and c_meta.get("next_token") is not None:
+                    nt_val, nt_err = _parse_optional_token(c_meta.get("next_token"), "next_token")
+                    if nt_err:
+                        counts_errors.append(f"counts_{nt_err}:{counts_path.name}")
+                    elif nt_val:
+                        counts_errors.append(f"counts_has_next_token:{counts_path.name}")
+            c_data = c_payload.get("data")
+            if not isinstance(c_data, list):
+                counts_errors.append(f"counts_missing_data_list:{counts_path.name}")
+                continue
+
+            for idx_row, row in enumerate(c_data):
+                if not isinstance(row, dict):
+                    counts_errors.append(f"counts_non_dict_bucket:{counts_path.name}[{idx_row}]")
+                    continue
+                st_dt = _parse_tz_aware_utc(row.get("start"))
+                en_dt = _parse_tz_aware_utc(row.get("end"))
+                if st_dt is None or en_dt is None or st_dt >= en_dt:
+                    counts_errors.append(f"counts_invalid_bucket_bounds:{counts_path.name}[{idx_row}]")
+                    continue
+                tc = row.get("tweet_count")
+                if not isinstance(tc, int) or isinstance(tc, bool) or tc < 0:
+                    counts_errors.append(f"counts_invalid_tweet_count:{counts_path.name}[{idx_row}]")
+                    continue
+                if en_dt <= start_dt or st_dt >= end_dt:
+                    out_of_window_buckets += 1
+                    continue
+                if (st_dt < start_dt < en_dt) or (st_dt < end_dt < en_dt):
+                    counts_errors.append(
+                        f"counts_straddling_window_boundary:"
+                        f"{st_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}..{en_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                    )
+                    continue
+                span = (st_dt, en_dt)
+                if span not in expected_spans_set:
+                    counts_errors.append(
+                        f"counts_non_canonical_span:"
+                        f"{st_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}..{en_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                    )
+                    continue
+                if span in observed_counts:
+                    if observed_counts[span] != tc:
+                        counts_errors.append(
+                            f"counts_conflicting_span:"
+                            f"{st_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}..{en_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+                            f"({observed_counts[span]}!={tc})"
+                        )
+                else:
+                    observed_counts[span] = tc
+
+        missing_intervals = [
+            f"{sp_s.strftime('%Y-%m-%dT%H:%M:%SZ')}..{sp_e.strftime('%Y-%m-%dT%H:%M:%SZ')}"
+            for (sp_s, sp_e) in expected_spans
+            if (sp_s, sp_e) not in observed_counts
+        ]
+        if missing_intervals:
+            counts_errors.append(f"counts_missing_interval:{len(missing_intervals)}")
+
+        diffs: dict[str, dict[str, Any]] = {}
+        for sp_s, sp_e in expected_spans:
+            if (sp_s, sp_e) not in observed_counts:
+                continue
+            exp = observed_counts[(sp_s, sp_e)]
+            got = sum(1 for ts in list_tweet_times.values() if sp_s <= ts < sp_e)
             if exp != got:
-                diffs[hr] = {"expected": exp, "actual": got, "delta": got - exp}
+                key = sp_s.strftime("%Y-%m-%dT%H:%M:%SZ")
+                diffs[key] = {
+                    "start": sp_s.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "end": sp_e.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "expected": exp,
+                    "actual": got,
+                    "delta": got - exp,
+                }
         counts_reconciliation = {
             "files": len(counts_paths),
-            "expected_total": sum(expected_hourly.values()),
-            "actual_list_total": sum(list_hourly.values()),
+            "expected_total": sum(observed_counts.values()),
+            "actual_list_total": len(list_tweet_times),
+            "out_of_window_buckets": out_of_window_buckets,
+            "missing_intervals": missing_intervals,
+            "errors": counts_errors,
             "hourly_diffs": diffs,
         }
 
@@ -680,7 +798,10 @@ def main(argv: list[str] | None = None) -> None:
             else None
         )
         has_partial_signal = bool(
-            incomplete_groups or unrecoverable_gap or counts_reconciliation.get("hourly_diffs")
+            incomplete_groups
+            or unrecoverable_gap
+            or counts_reconciliation.get("hourly_diffs")
+            or counts_reconciliation.get("errors")
         )
         if args.run_status in ("complete", "empty") and has_partial_signal:
             print(

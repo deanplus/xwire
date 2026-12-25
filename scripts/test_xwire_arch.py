@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -440,7 +441,17 @@ class TestStageCFxHybrid(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             roster = root / "roster.json"
-            roster.write_text(json.dumps({"handles": ["alice", "bob", "charlie"]}), encoding="utf-8")
+            roster.write_text(
+                json.dumps(
+                    {
+                        "profile": "crypto",
+                        "list_id": "1000000000000000002",
+                        "roster_completeness": "complete_snapshot",
+                        "handles": ["alice", "bob", "charlie"],
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             # Case A: 100% free success -> 0 paid xurl calls, $0.00 cost
             out_free = root / "free_run"
@@ -550,7 +561,6 @@ class TestStageCFxHybrid(unittest.TestCase):
                     "--out-dir", str(out_fb),
                     "--cache-file", str(root / "c2.json"),
                     "--no-seed-local",
-                    "--no-fx",
                     "--resolve-authors", "none",
                 ])
 
@@ -637,7 +647,17 @@ class TestRound1ReviewFixes(unittest.TestCase):
             root = Path(tmp)
             xurl_daily.use_fixture_profiles(data_root=root / "data", wiki_root=root / "wiki")
             roster = root / "roster.json"
-            roster.write_text(json.dumps({"handles": ["alice", "bob"]}), encoding="utf-8")
+            roster.write_text(
+                json.dumps(
+                    {
+                        "profile": "crypto",
+                        "list_id": "1000000000000000002",
+                        "roster_completeness": "complete_snapshot",
+                        "handles": ["alice", "bob"],
+                    }
+                ),
+                encoding="utf-8",
+            )
             out_dir = root / "out"
             now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
 
@@ -673,7 +693,6 @@ class TestRound1ReviewFixes(unittest.TestCase):
                         "--out-dir", str(out_dir),
                         "--cache-file", str(root / "c.json"),
                         "--no-seed-local",
-                        "--no-fx",
                         "--resolve-authors", "none",
                     ])
 
@@ -769,7 +788,17 @@ class TestRound1ReviewFixes(unittest.TestCase):
             root = Path(tmp)
             xurl_daily.use_fixture_profiles(data_root=root / "data", wiki_root=root / "wiki")
             roster = root / "roster.json"
-            roster.write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+            roster.write_text(
+                json.dumps(
+                    {
+                        "profile": "crypto",
+                        "list_id": "1000000000000000002",
+                        "roster_completeness": "complete_snapshot",
+                        "handles": ["alice"],
+                    }
+                ),
+                encoding="utf-8",
+            )
             out_dir = root / "out"
             now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
             with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "shared.json"), \
@@ -795,7 +824,6 @@ class TestRound1ReviewFixes(unittest.TestCase):
                         "--out-dir", str(out_dir),
                         "--cache-file", str(root / "c.json"),
                         "--no-seed-local",
-                        "--no-fx",
                         "--resolve-authors", "none",
                     ])
             self.assertEqual(exit_cm.exception.code, 1)
@@ -886,6 +914,9 @@ class TestRound1ReviewFixes(unittest.TestCase):
             prompt_box_dst = _box_path(manifest["prompt"]["box_target_path"])
             prompt_box_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(res["prompt_path"], prompt_box_dst)
+            roster_box_dst = _box_path(manifest["roster"]["box_target_path"])
+            roster_box_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / manifest["roster"]["source_in_repo"], roster_box_dst)
             for dep in manifest["runtime_deps"]:
                 dst = _box_path(dep["box_target_path"])
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1081,7 +1112,17 @@ class TestRound2ReviewFixes(unittest.TestCase):
             root = Path(tmp)
             xurl_daily.use_fixture_profiles(data_root=root / "data", wiki_root=root / "wiki")
             roster = root / "roster.json"
-            roster.write_text(json.dumps({"handles": ["alice", "bob"]}), encoding="utf-8")
+            roster.write_text(
+                json.dumps(
+                    {
+                        "profile": "crypto",
+                        "list_id": "1000000000000000002",
+                        "roster_completeness": "complete_snapshot",
+                        "handles": ["alice", "bob"],
+                    }
+                ),
+                encoding="utf-8",
+            )
             out_dir = root / "first_run"
             now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
             fx_all_failed = {
@@ -1117,7 +1158,6 @@ class TestRound2ReviewFixes(unittest.TestCase):
                         "--out-dir", str(out_dir),
                         "--cache-file", str(root / "c.json"),
                         "--no-seed-local",
-                        "--no-fx",
                         "--resolve-authors", "none",
                     ])
             self.assertEqual(cm.exception.code, 1)
@@ -1131,7 +1171,17 @@ class TestRound2ReviewFixes(unittest.TestCase):
             root = Path(tmp)
             xurl_daily.use_fixture_profiles(data_root=root / "data", wiki_root=root / "wiki")
             roster = root / "roster.json"
-            roster.write_text(json.dumps({"handles": ["alice", "bob"]}), encoding="utf-8")
+            roster.write_text(
+                json.dumps(
+                    {
+                        "profile": "crypto",
+                        "list_id": "1000000000000000002",
+                        "roster_completeness": "complete_snapshot",
+                        "handles": ["alice", "bob"],
+                    }
+                ),
+                encoding="utf-8",
+            )
             out_dir = root / "partial_contract_run"
             now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
             fx_partial_ce = {
@@ -1169,7 +1219,6 @@ class TestRound2ReviewFixes(unittest.TestCase):
                     "--out-dir", str(out_dir),
                     "--cache-file", str(root / "c.json"),
                     "--no-seed-local",
-                    "--no-fx",
                     "--resolve-authors", "none",
                 ])
             m1 = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
@@ -1225,6 +1274,9 @@ class TestRound2ReviewFixes(unittest.TestCase):
             prompt_box_dst = _box_path(manifest["prompt"]["box_target_path"])
             prompt_box_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(res["prompt_path"], prompt_box_dst)
+            roster_box_dst = _box_path(manifest["roster"]["box_target_path"])
+            roster_box_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / manifest["roster"]["source_in_repo"], roster_box_dst)
             for dep in manifest["runtime_deps"]:
                 dst = _box_path(dep["box_target_path"])
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -1338,6 +1390,9 @@ class TestRound3ReviewFixes(unittest.TestCase):
             prompt_box_dst = _box_path(manifest["prompt"]["box_target_path"])
             prompt_box_dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(res["prompt_path"], prompt_box_dst)
+            roster_box_dst = _box_path(manifest["roster"]["box_target_path"])
+            roster_box_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / manifest["roster"]["source_in_repo"], roster_box_dst)
             for dep in manifest["runtime_deps"]:
                 dst = _box_path(dep["box_target_path"])
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2353,6 +2408,799 @@ class TestPostCutoverRound4ReviewFixes(unittest.TestCase):
             )
             self.assertEqual(b_ptok_mismatch["run_status"], "partial")
             self.assertIn("ai_list", b_ptok_mismatch["coverage"]["incomplete_groups"])
+
+
+class TestFullReviewFixesWS1toWS4(unittest.TestCase):
+    """Comprehensive Plan v4 WS7 regression tests covering WS1, WS2, WS3, and WS4."""
+
+    def _make_profile_yaml(self, base: dict, *, name: str, work_subdir: str, list_id: str, wiki_root: Path, legacy_subdir: str | None = None, max_results: int = 100) -> dict:
+        doc = copy.deepcopy(base)
+        doc["profile"] = name
+        doc["source_identity"]["list_id"] = list_id
+        doc["source_identity"]["list_tag_prefix"] = f"{name}_list"
+        doc["paths"]["wiki_root"] = str(wiki_root)
+        doc["paths"]["roster_file"] = f"rosters/{name}.json"
+        doc["paths"]["grok_pack_subdir"] = f"grok-packs/{name}"
+        if legacy_subdir is not None:
+            doc["paths"]["legacy_grok_pack_subdir"] = legacy_subdir
+        else:
+            doc["paths"].pop("legacy_grok_pack_subdir", None)
+        doc["xurl"]["work_subdir"] = work_subdir
+        doc["xurl"]["max_results"] = max_results
+        doc["grok_box"]["box_workdir"] = f"/home/box/{name}-daily"
+        doc["grok_box"]["box_prompt_filename"] = f"grok-bot-{name}.md"
+        for dep in doc["grok_box"]["runtime_deps"]:
+            dep["box_target_path"] = f"/home/box/{name}-daily/tools/{dep['name']}.py"
+        return doc
+
+    def test_ws1_multi_profile_inventory_nested_override_symlinks_shared_seed_cli_credits_summary(self) -> None:
+        orig_profiles = dict(xurl_daily.PROFILES)
+        orig_proj = xurl_daily.PROJECT_ROOT
+        orig_data = xurl_daily.DATA_ROOT
+        orig_wiki = xurl_daily.WIKI_ROOT
+        orig_exp_wiki = xurl_daily._EXPLICIT_WIKI_ROOT
+        orig_cache = xurl_daily.DEFAULT_SHARED_CACHE
+        def _restore():
+            xurl_daily.PROFILES.clear()
+            xurl_daily.PROFILES.update(orig_profiles)
+            xurl_daily.PROJECT_ROOT = orig_proj
+            xurl_daily.DATA_ROOT = orig_data
+            xurl_daily.WIKI_ROOT = orig_wiki
+            xurl_daily._EXPLICIT_WIKI_ROOT = orig_exp_wiki
+            xurl_daily.DEFAULT_SHARED_CACHE = orig_cache
+        self.addCleanup(_restore)
+
+        base_yaml = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_root = root / "data"
+            wiki_a = root / "wiki_a"
+            wiki_b = root / "wiki_b"
+            for d in (root / "profiles", root / "rosters", data_root, wiki_a, wiki_b):
+                d.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+
+            (root / "rosters" / "ai.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+            (root / "rosters" / "crypto.json").write_text(json.dumps({"handles": ["bob"]}), encoding="utf-8")
+
+            ai_doc = self._make_profile_yaml(base_yaml, name="ai", work_subdir="ai-daily-xurl", list_id="1001", wiki_root=wiki_a, legacy_subdir="tmp/grok-ai")
+            crypto_doc = self._make_profile_yaml(base_yaml, name="crypto", work_subdir="historical/crypto", list_id="1002", wiki_root=wiki_b, legacy_subdir="tmp/grok-crypto")
+            (root / "profiles" / "ai.yaml").write_text(yaml.safe_dump(ai_doc, sort_keys=False), encoding="utf-8")
+            (root / "profiles" / "crypto.yaml").write_text(yaml.safe_dump(crypto_doc, sort_keys=False), encoding="utf-8")
+
+            # Same-name override profile pointing to a different work_root B
+            override_doc = self._make_profile_yaml(base_yaml, name="crypto", work_subdir="override-crypto", list_id="1002", wiki_root=wiki_b, legacy_subdir="tmp/grok-crypto")
+            override_file = root / "override_crypto.yaml"
+            override_file.write_text(yaml.safe_dump(override_doc, sort_keys=False), encoding="utf-8")
+
+            # Seed cost ledgers in ai, nested historical/crypto, and override-crypto
+            for rel_dir, app_name, posts in (
+                ("ai-daily-xurl/2026-12-25", "app1", 4),
+                ("historical/crypto/2026-12-25", "app1", 6),
+                ("override-crypto/2026-12-25", "app1", 2),
+            ):
+                lp = data_root / rel_dir / "cost_ledger.jsonl"
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                lp.write_text(
+                    json.dumps(
+                        {
+                            "kind": "call",
+                            "ts_utc": "2026-12-25T02:00:00Z",
+                            "utc_day": "2026-12-25",
+                            "app": app_name,
+                            "tag": "main",
+                            "endpoint": "/2/tweets/search/recent",
+                            "posts": posts,
+                            "users": 0,
+                            "post_ids": [f"{rel_dir}_{i}" for i in range(posts)],
+                            "user_ids": [],
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            # Symlink file & symlink directory negatives outside data_root (must be skipped!)
+            outside = root / "outside"
+            (outside / "day").mkdir(parents=True)
+            ext_ledger = outside / "day" / "cost_ledger.jsonl"
+            ext_ledger.write_text(
+                json.dumps({"kind": "call", "utc_day": "2026-12-25", "app": "app1", "posts": 999, "users": 0}) + "\n",
+                encoding="utf-8",
+            )
+            os.symlink(outside, data_root / "symlink_dir")
+            (data_root / "sym_wrap" / "2026-12-25").mkdir(parents=True)
+            os.symlink(ext_ledger, data_root / "sym_wrap" / "2026-12-25" / "cost_ledger.jsonl")
+
+            xurl_daily.PROJECT_ROOT = root
+            xurl_daily.DATA_ROOT = data_root
+            xurl_daily._EXPLICIT_WIKI_ROOT = None
+            xurl_daily.DEFAULT_SHARED_CACHE = data_root / "xurl-daily" / "author_cache.json"
+
+            # 1) Empty PROFILES -> CLI cost --all-profiles with same-name override retains nested A + B + ai
+            xurl_daily.PROFILES.clear()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "crypto",
+                    "--profile-file", str(override_file),
+                    "--data-root", str(data_root),
+                    "cost", "--all-profiles", "--date", "2026-12-25",
+                ])
+            cost_out = json.loads(buf.getvalue())
+            self.assertIn("ai", cost_out["per_profile_report_date"])
+            self.assertIn("crypto", cost_out["per_profile_report_date"])
+            self.assertIn("crypto(override)", cost_out["per_profile_report_date"])
+            self.assertEqual(cost_out["combined_report_date_dedup"]["dedup_posts_utc_day"], 12)
+
+            # 2) Recursive budget root discovery finds nested historical/crypto, skips symlink file/dir, dedups roots
+            roots = xurl_daily._discover_budget_roots(data_root / "ai-daily-xurl" / "2026-12-25" / "cost_ledger.jsonl", data_root)
+            self.assertIn((data_root / "historical" / "crypto").resolve(), roots)
+            self.assertIn((data_root / "ai-daily-xurl").resolve(), roots)
+            self.assertIn((data_root / "override-crypto").resolve(), roots)
+            self.assertNotIn(outside.resolve(), roots)
+            self.assertNotIn((data_root / "sym_wrap").resolve(), roots)
+
+            # 3) _validate_digest_out protects nested work_root A even when override is active
+            with self.assertRaises(SystemExit):
+                xurl_daily._validate_digest_out(
+                    data_root / "historical" / "crypto" / "2026-12-25" / "manifest.json",
+                    data_root / "override-crypto" / "2026-12-25",
+                    data_root / "xurl-daily" / "author_cache.json",
+                )
+
+            # 4) Malformed profiles/*.yaml fails closed (not silently skipped)
+            bad_yml = root / "profiles" / "broken.yaml"
+            bad_yml.write_text("schema_version: 999\nprofile: broken\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                xurl_daily._collect_profile_inventory(data_root=data_root, strict=True)
+            bad_yml.unlink()
+
+            # 5) Cross-profile shared author seeding with NO global WIKI_ROOT override + two distinct legacy dirs
+            (wiki_a / "tmp" / "grok-ai").mkdir(parents=True)
+            (wiki_a / "tmp" / "grok-ai" / "2026-12-24.json").write_text(
+                json.dumps({"tweets": [{"id": "1", "author_id": "9001", "username": "ai_legacy_user"}]}),
+                encoding="utf-8",
+            )
+            (wiki_b / "tmp" / "grok-crypto").mkdir(parents=True)
+            (wiki_b / "tmp" / "grok-crypto" / "2026-12-24.json").write_text(
+                json.dumps({"tweets": [{"id": "2", "author_id": "9002", "username": "crypto_leg_usr"}]}),
+                encoding="utf-8",
+            )
+            (data_root / "grok-packs" / "ai").mkdir(parents=True)
+            (data_root / "grok-packs" / "ai" / "2026-12-25.json").write_text(
+                json.dumps({"tweets": [{"id": "3", "author_id": "9003", "username": "ai_new_user"}]}),
+                encoding="utf-8",
+            )
+            xurl_daily.PROFILES.clear()
+            xurl_daily._EXPLICIT_WIKI_ROOT = None
+            seed_cache = root / "seeded_authors.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "crypto",
+                    "--data-root", str(data_root),
+                    "seed-authors", "--cache-file", str(seed_cache),
+                ])
+            seeded = xurl_daily.load_author_cache(seed_cache)
+            self.assertEqual(seeded["9001"]["username"], "ai_legacy_user")
+            self.assertEqual(seeded["9002"]["username"], "crypto_leg_usr")
+            self.assertEqual(seeded["9003"]["username"], "ai_new_user")
+
+            # --no-default-packs disables all default scanning
+            only_extra = root / "extra_seed.json"
+            only_extra.write_text(json.dumps({"tweets": [{"id": "4", "author_id": "9004", "username": "extra_only"}]}), encoding="utf-8")
+            seed_cache2 = root / "seeded_only_extra.json"
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "crypto", "--data-root", str(data_root),
+                    "seed-authors", "--no-default-packs", "--from-file", str(only_extra), "--cache-file", str(seed_cache2),
+                ])
+            seeded2 = xurl_daily.load_author_cache(seed_cache2)
+            self.assertEqual(set(seeded2.keys()), {"9004"})
+
+            # 6) register-billing-root: top-level --data-root, subcommand --data-root, and conflicting both
+            dr_a = root / "dr_a"
+            dr_b = root / "dr_b"
+            dr_a.mkdir()
+            dr_b.mkdir()
+            with contextlib.redirect_stdout(io.StringIO()):
+                xurl_daily.main(["--data-root", str(dr_a), "register-billing-root", "--app", "app_top"])
+            self.assertEqual(Path(xwire_config.read_billing_roots(root)["app_top"]["canonical_data_root"]).resolve(), dr_a.resolve())
+            with contextlib.redirect_stdout(io.StringIO()):
+                xurl_daily.main(["register-billing-root", "--app", "app_sub", "--data-root", str(dr_b)])
+            self.assertEqual(Path(xwire_config.read_billing_roots(root)["app_sub"]["canonical_data_root"]).resolve(), dr_b.resolve())
+            with self.assertRaises(SystemExit):
+                xurl_daily.main(["--data-root", str(dr_a), "register-billing-root", "--app", "app_conflict", "--data-root", str(dr_b)])
+
+            # 7) xurl_credits accepts custom profile names like example_ai
+            cred_dir = root / "custom_cred_day"
+            (cred_dir / "credit_runs").mkdir(parents=True)
+            lg_custom = xurl_daily.CostLedger(cred_dir / "cost_ledger.jsonl")
+            uid = "a" * 32
+            receipt_doc = {
+                "id": uid,
+                "profile": "example_ai",
+                "command": "fetch",
+                "app": "app_custom",
+                "state": "finished",
+                "before": {"at": "2026-12-25T00:00:00Z", "total_balance": "20.00", "prepaid_balance": "20.00", "free_balance": "0.00"},
+                "after": {"at": "2026-12-25T00:01:00Z", "total_balance": "20.00", "prepaid_balance": "20.00", "free_balance": "0.00"},
+                "row_count": 0,
+            }
+            receipt_doc["sha256"] = xurl_credits._checksum(receipt_doc, [])
+            (cred_dir / "credit_runs" / f"{uid}.json").write_text(json.dumps(receipt_doc), encoding="utf-8")
+            obs = xurl_credits.collect_balance_observations(lg_custom)
+            self.assertEqual(len(obs), 2)
+            rec = xurl_credits.report(lg_custom)
+            self.assertEqual(rec["runs"][0]["profile"], "example_ai")
+
+            # 8) cmd_summary fails closed on corrupt/empty manifest.json, keeps orphan no-manifest compatibility
+            bad_man_dir = root / "bad_man_day"
+            bad_man_dir.mkdir()
+            (bad_man_dir / "tweets_merged.json").write_text(json.dumps([{"id": "1", "text": "hi", "created_at_utc": "2026-12-25T00:00:00Z"}]), encoding="utf-8")
+            (bad_man_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                xurl_daily.main(["--profile", "ai", "--data-root", str(data_root), "summary", "--out-dir", str(bad_man_dir), "--no-seed-local"])
+
+            orphan_dir = root / "orphan_day"
+            orphan_dir.mkdir()
+            (orphan_dir / "tweets_merged.json").write_text(
+                json.dumps([{"id": "1", "text": "orphan ok", "created_at_utc": "2026-12-25T00:00:00Z", "created_at_bj": "2026-12-25 08:00:00", "author_id": "10", "username": "alice", "url": "https://x.com/alice/status/1", "sources": ["ai_list_main"], "public_metrics": {}}]),
+                encoding="utf-8",
+            )
+            buf_o = io.StringIO()
+            with contextlib.redirect_stdout(buf_o):
+                xurl_daily.main(["--profile", "ai", "--data-root", str(data_root), "summary", "--out-dir", str(orphan_dir), "--no-seed-local"])
+            self.assertIn("orphan ok", buf_o.getvalue())
+
+    def test_ws2_fx_hybrid_hardening_full_mode_cap_abort_and_roster_gate(self) -> None:
+        orig_profiles = dict(xurl_daily.PROFILES)
+        self.addCleanup(lambda: (xurl_daily.PROFILES.clear(), xurl_daily.PROFILES.update(orig_profiles)))
+        start_dt = dt.datetime(2026, 12, 22, 8, 0, tzinfo=xurl_daily.TZ_BJ)
+        end_dt = dt.datetime(2026, 12, 23, 8, 0, tzinfo=xurl_daily.TZ_BJ)
+        now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
+
+        # 1) parse_handle_timeline: reposts, reposted_by, _public, _incomplete, facets, note_tweet, provider/fx_author
+        good_doc = {
+            "code": 200,
+            "tweets": [
+                {
+                    "id": "90001",
+                    "created_at": "2026-12-22T12:00:00Z",
+                    "reposts": 17,
+                    "likes": 40,
+                    "is_note_tweet": True,
+                    "raw_text": {
+                        "text": "Long note tweet body",
+                        "facets": [{"type": "url", "original": "https://t.co/abc", "replacement": "https://example.com/spec"}],
+                    },
+                    "author": {"id": "701", "screen_name": "alice_fx", "name": "Alice FX"},
+                },
+                {
+                    "id": "90002",
+                    "created_at": "2026-12-22T12:10:00Z",
+                    "text": "Reposted item",
+                    "reposted_by": {"screen_name": "alice_fx"},
+                    "author": {"id": "702", "screen_name": "other"},
+                },
+            ],
+        }
+        parsed = xurl_fx.parse_handle_timeline(good_doc, "alice_fx", start_dt=start_dt, end_dt=end_dt)
+        self.assertEqual(len(parsed["tweets"]), 1)
+        tw = parsed["tweets"][0]
+        self.assertEqual(tw["public_metrics"]["retweet_count"], 17)
+        self.assertEqual(tw["provider"], "fxtwitter")
+        self.assertEqual(tw["fx_author"]["username"], "alice_fx")
+        self.assertEqual(tw["note_tweet"]["text"], "Long note tweet body")
+        self.assertEqual(tw["entities"]["urls"][0]["expanded_url"], "https://example.com/spec")
+
+        # Non-public & incomplete items must fail closed
+        for bad_item in (
+            {"id": "90003", "created_at": "2026-12-22T12:00:00Z", "text": "sec", "protected": True},
+            {"id": "90004", "created_at": "2026-12-22T12:00:00Z", "text": "cut", "truncated": True},
+        ):
+            with self.assertRaises(ValueError):
+                xurl_fx.parse_handle_timeline({"code": 200, "tweets": [bad_item]}, "alice_fx", start_dt=start_dt, end_dt=end_dt)
+
+        # harvest_authors_from_tweets must NEVER promote fxtwitter to entity_url(3); merge_and_dedup_tweets falls back to fx_author when author_id absent
+        c_mem: dict = {}
+        xurl_daily.harvest_authors_from_tweets([tw], c_mem)
+        self.assertEqual(c_mem["701"]["source"], "fxtwitter")
+        tw_no_aid = {"id": "90005", "text": "no aid", "created_at": "2026-12-22T12:00:00Z", "provider": "fxtwitter", "fx_author": {"username": "no_aid_user", "name": "NA", "source": "fxtwitter"}, "public_metrics": {}}
+        merged_no_aid = xurl_daily.merge_and_dedup_tweets([{"tag": "ai_list_main", "tweets": [tw_no_aid]}], {})
+        self.assertEqual(merged_no_aid[0]["username"], "no_aid_user")
+        self.assertEqual(merged_no_aid[0]["url"], "https://x.com/no_aid_user/status/90005")
+
+        # 2) HTTP 400/401/403/405/422 -> contract_error; all-404/410 -> contract_error; JSON code=429 -> circuit breaker
+        for code in (400, 401, 403, 405, 422):
+            def _fake_subproc(cmd, **kw):
+                return subprocess.CompletedProcess(cmd, 0, stdout=str(code).encode("ascii"))
+            with mock.patch.object(subprocess, "run", side_effect=_fake_subproc):
+                doc, err = xurl_fx._request_endpoint("user/alice/tweets", time.monotonic() + 5.0, threading.Event())
+            self.assertIsNone(doc)
+            self.assertEqual(err, f"contract_error:http_{code}")
+
+        res_all404 = xurl_fx.fetch_handle_timelines(["alice", "bob"], start_dt=start_dt, end_dt=end_dt, request_fn=lambda *a, **k: (None, "http_404"))
+        self.assertEqual(res_all404["failed_handles"], [])
+        self.assertEqual(set(res_all404["contract_error_handles"]), {"alice", "bob"})
+
+        # JSON body code=429 trips stopped immediately
+        def _fake_json429(cmd, **kw):
+            out_idx = cmd.index("--output") + 1
+            Path(cmd[out_idx]).write_text(json.dumps({"code": 429, "message": "rate limit"}), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"200")
+        ev = threading.Event()
+        with mock.patch.object(subprocess, "run", side_effect=_fake_json429):
+            doc429, err429 = xurl_fx._request_endpoint("user/alice/tweets", time.monotonic() + 5.0, ev)
+        self.assertIsNone(doc429)
+        self.assertEqual(err429, "rate_limited")
+        self.assertTrue(ev.is_set())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xurl_daily.use_fixture_profiles(data_root=root / "data", wiki_root=root / "wiki")
+            complete_ai_roster = root / "ai_complete.json"
+            complete_ai_roster.write_text(
+                json.dumps({"profile": "ai", "list_id": "1000000000000000001", "roster_completeness": "complete_snapshot", "handles": ["alice", "bob", "carol"]}),
+                encoding="utf-8",
+            )
+            partial_ai_roster = root / "ai_partial.json"
+            partial_ai_roster.write_text(
+                json.dumps({"profile": "ai", "list_id": "1000000000000000001", "roster_completeness": "partial_seed", "handles": ["alice"]}),
+                encoding="utf-8",
+            )
+            wrong_prof_roster = root / "wrong_prof.json"
+            wrong_prof_roster.write_text(
+                json.dumps({"profile": "crypto", "list_id": "1000000000000000001", "roster_completeness": "partial_seed", "handles": ["alice"]}),
+                encoding="utf-8",
+            )
+
+            # 3) --no-fx / XURL_NO_FX=1 / --auth oauth2 block fx-hybrid BEFORE budget_policy.json
+            for extra_args, extra_env in (
+                (["--no-fx"], {}),
+                ([], {"XURL_NO_FX": "1"}),
+                (["--auth", "oauth2", "--username", "me"], {}),
+            ):
+                blk_dir = root / f"blk_{len(extra_args)}_{extra_env.get('XURL_NO_FX', '0')}"
+                with mock.patch.dict(os.environ, extra_env), self.assertRaises(SystemExit):
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid",
+                        "--roster-file", str(complete_ai_roster), "--cutoff", "2026-12-23 08:00:00",
+                        "--prev-cutoff", "2026-12-22 08:00:00", "--out-dir", str(blk_dir), "--no-seed-local",
+                    ] + extra_args)
+                self.assertFalse((blk_dir / "budget_policy.json").exists())
+
+            # 4) ProxyConfigError fails closed to last_failed_run.json (preflight_blocked), 0 paid calls
+            proxy_dir = root / "proxy_blk"
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "sh.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_daily, "resolve_proxy_plan", side_effect=xurl_daily.ProxyConfigError("bad proxy")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_p:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid",
+                        "--roster-file", str(complete_ai_roster), "--cutoff", "2026-12-23 08:00:00",
+                        "--prev-cutoff", "2026-12-22 08:00:00", "--out-dir", str(proxy_dir), "--no-seed-local",
+                    ])
+            self.assertEqual(cm_p.exception.code, 1)
+            self.assertEqual(json.loads((proxy_dir / "last_failed_run.json").read_text())["run_status"], "preflight_blocked")
+
+            # 5) In-memory cache sync prevents redundant /2/users paid lookup, AND passes curl_env/curl_noproxy
+            captured_fx_kwargs: dict = {}
+            def _capture_fx(*a, **kw):
+                captured_fx_kwargs.update(kw)
+                return {
+                    "tweets": [{"id": "91001", "text": "fx post", "created_at": "2026-12-22T12:00:00Z", "author_id": "8801", "provider": "fxtwitter", "fx_author": {"username": "fx_alice", "name": "Alice", "source": "fxtwitter"}, "public_metrics": {"like_count": 50}}],
+                    "authors": {"8801": {"username": "fx_alice", "name": "Alice", "source": "fxtwitter", "updated_at": "2026-12-23T00:00:00Z"}},
+                    "succeeded_handles": ["alice", "bob", "carol"],
+                    "failed_handles": [],
+                    "contract_error_handles": [],
+                    "truncated_handles": [],
+                    "errors": {},
+                    "rate_limited": False,
+                }
+            fake_plan = xurl_daily.ProxyPlan(xurl_env={"X": "1"}, curl_env={"C": "2"}, curl_noproxy="localhost", source="test", redacted_url="http://127.0.0.1:7890", use_proxy=True)
+            sync_dir = root / "cache_sync_dir"
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "sh2.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_daily, "resolve_proxy_plan", return_value=fake_plan), \
+                    mock.patch.object(xurl_fx, "fetch_handle_timelines", side_effect=_capture_fx), \
+                    mock.patch.object(xurl_daily, "_call_xurl", side_effect=AssertionError("redundant /2/users must not run")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid",
+                    "--roster-file", str(complete_ai_roster), "--cutoff", "2026-12-23 08:00:00",
+                    "--prev-cutoff", "2026-12-22 08:00:00", "--out-dir", str(sync_dir),
+                    "--cache-file", str(root / "sync_cache.json"), "--no-seed-local", "--resolve-authors", "all",
+                ])
+            self.assertEqual(captured_fx_kwargs["env"], {"C": "2"})
+            self.assertEqual(captured_fx_kwargs["noproxy"], "localhost")
+            self.assertEqual(json.loads((sync_dir / "manifest.json").read_text())["author_resolution"]["api_resolved"], 0)
+
+            # 6) --mode full hitting --fx-max-fallback-handles: strictly 0 reservations / 0 paid calls (search+gap+authors), protects prior snapshot!
+            cap_dir = root / "cap_full_dir"
+            fx_cap_res = {
+                "tweets": [{"id": "92001", "text": "free partial", "created_at": "2026-12-22T12:00:00Z", "author_id": "8999", "provider": "fxtwitter", "public_metrics": {"like_count": 99}}],
+                "authors": {},
+                "succeeded_handles": ["alice"],
+                "failed_handles": ["bob", "carol"],
+                "contract_error_handles": [],
+                "truncated_handles": [],
+                "errors": {"bob": "http_500", "carol": "http_500"},
+                "rate_limited": False,
+            }
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "sh3.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_fx, "fetch_handle_timelines", return_value=fx_cap_res), \
+                    mock.patch.object(xurl_daily, "_call_xurl", side_effect=AssertionError("cap abort must make 0 paid X calls in full mode")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_cap:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "full", "--list-backend", "fx-hybrid",
+                        "--roster-file", str(complete_ai_roster), "--fx-max-fallback-handles", "1",
+                        "--cutoff", "2026-12-23 08:00:00", "--prev-cutoff", "2026-12-22 06:00:00",
+                        "--out-dir", str(cap_dir), "--cache-file", str(root / "cap_c.json"),
+                        "--no-seed-local", "--resolve-authors", "all",
+                    ])
+            self.assertEqual(cm_cap.exception.code, 1)
+            self.assertFalse((cap_dir / "manifest.json").exists())
+            self.assertTrue((cap_dir / "manifest.partial.json").exists())
+            p_man = json.loads((cap_dir / "manifest.partial.json").read_text())
+            self.assertTrue(p_man["fx_hybrid"]["fallback_cap_exceeded"])
+            self.assertEqual(p_man["cost"]["total_calls"], 0)
+            self.assertTrue(all(g["status"] == "skipped_fx_fallback_cap" for g in p_man["groups"] if g["tag"] != "ai_list_main"))
+
+            # 7) Roster gate: partial_seed rejected by default, conflicting profile rejected even with --allow-partial-roster,
+            #    --allow-partial-roster marks partial and survives cmd_merge reload, and --reuse-existing discloses completeness warning!
+            with self.assertRaises(SystemExit):
+                xurl_daily.main(["--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid", "--roster-file", str(partial_ai_roster), "--cutoff", "2026-12-23 08:00:00", "--prev-cutoff", "2026-12-22 08:00:00", "--out-dir", str(root / "r_deny"), "--no-seed-local"])
+            with self.assertRaises(SystemExit):
+                xurl_daily.main(["--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid", "--roster-file", str(wrong_prof_roster), "--allow-partial-roster", "--cutoff", "2026-12-23 08:00:00", "--prev-cutoff", "2026-12-22 08:00:00", "--out-dir", str(root / "r_wrong"), "--no-seed-local"])
+
+            part_dir = root / "partial_roster_run"
+            fx_one = {
+                "tweets": [{"id": "93001", "text": "partial roster tweet", "created_at": "2026-12-22T12:00:00Z", "author_id": "101", "provider": "fxtwitter", "fx_author": {"username": "alice", "name": "A", "source": "fxtwitter"}, "public_metrics": {}}],
+                "authors": {"101": {"username": "alice", "name": "A", "source": "fxtwitter", "updated_at": "2026-12-23T00:00:00Z"}},
+                "succeeded_handles": ["alice"], "failed_handles": [], "contract_error_handles": [], "truncated_handles": [], "errors": {}, "rate_limited": False,
+            }
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "sh4.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_fx, "fetch_handle_timelines", return_value=fx_one), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid",
+                    "--roster-file", str(partial_ai_roster), "--allow-partial-roster",
+                    "--cutoff", "2026-12-23 08:00:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                    "--out-dir", str(part_dir), "--cache-file", str(root / "pr_c.json"),
+                    "--no-seed-local", "--resolve-authors", "none",
+                ])
+                xurl_daily.main(["--profile", "ai", "merge", "--out-dir", str(part_dir), "--cache-file", str(root / "pr_c.json"), "--no-seed-local"])
+            pm_after_merge = json.loads((part_dir / "manifest.json").read_text())
+            self.assertEqual(pm_after_merge["run_status"], "partial")
+            self.assertIn("ai_list_main", pm_after_merge["coverage"]["incomplete_groups"])
+
+            # Reuse disclosure on pre-gate/partial fx-hybrid snapshot
+            reuse_buf = io.StringIO()
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "shared_state" / "sh4.json"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    contextlib.redirect_stdout(reuse_buf), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "ai", "collect", "--offline-only", "--list-backend", "fx-hybrid",
+                    "--date", "2026-12-23",
+                    "--out-dir", str(part_dir), "--cache-file", str(root / "pr_c.json"), "--no-seed-local",
+                ])
+            self.assertIn("Roster warning", reuse_buf.getvalue())
+            self.assertIn("Roster warning:", (part_dir / "digest.md").read_text(encoding="utf-8"))
+
+            # Prior valid snapshot with empty list + non-empty search MUST be protected on fallback-cap rerun!
+            prot_dir = root / "prot_empty_list_search"
+            prot_dir.mkdir()
+            prev_tweets = json.dumps([
+                {"id": "94001", "created_at_utc": "2026-12-22T10:00:00Z", "created_at_bj": "2026-12-22 18:00:00", "window_bucket": "main", "text": "search hit", "author_id": "201", "username": "s_user", "url": "https://x.com/s_user/status/94001", "sources": ["g1a_tools"], "public_metrics": {}}
+            ])
+            prev_sha = hashlib.sha256(prev_tweets.encode("utf-8")).hexdigest()
+            (prot_dir / "tweets_merged.json").write_text(prev_tweets, encoding="utf-8")
+            (prot_dir / "manifest.json").write_text(json.dumps({
+                "profile": "ai", "report_date": "2026-12-23", "run_id": "prev1", "fetch_baseline_id": "prev1",
+                "run_status": "complete", "tweets_file": "tweets_merged.json", "tweets_sha256": prev_sha,
+                "cutoff_bj": "2026-12-23T08:00:00+08:00", "window_start_bj": "2026-12-22T08:00:00+08:00",
+                "merged_unique_tweets": 1, "fetch_groups": [{"tag": "ai_list_main", "raw_count": 0, "status": "empty"}, {"tag": "g1a_tools", "raw_count": 1, "status": "complete"}],
+                "groups": [{"tag": "ai_list_main", "raw_count": 0, "status": "empty"}, {"tag": "g1a_tools", "raw_count": 1, "status": "complete"}],
+            }), encoding="utf-8")
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "shared_state" / "sh5.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_fx, "fetch_handle_timelines", return_value=fx_cap_res), \
+                    mock.patch.object(xurl_daily, "_call_xurl", side_effect=AssertionError("0 paid X calls")), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_prot:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "full", "--list-backend", "fx-hybrid",
+                        "--roster-file", str(complete_ai_roster), "--fx-max-fallback-handles", "1",
+                        "--cutoff", "2026-12-23 08:01:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                        "--out-dir", str(prot_dir), "--cache-file", str(root / "pr2_c.json"),
+                        "--no-seed-local", "--resolve-authors", "all",
+                    ])
+            self.assertEqual(cm_prot.exception.code, 1)
+            self.assertEqual(json.loads((prot_dir / "manifest.json").read_text())["run_id"], "prev1")
+            self.assertTrue((prot_dir / "manifest.partial.json").exists())
+
+    def test_ws3_process_x_pages_canonical_counts_and_box_checkers_txt_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Canonical clipped UTC-hour partition (25 buckets, Grok AI live shape 22:44:08Z -> 22:44:08Z)
+            start_s = "2026-12-23T22:44:08Z"
+            end_s = "2026-12-24T22:44:08Z"
+            p1 = root / "list_p1.json"
+            p2 = root / "list_p2.json"
+            # Duplicate tweet 101 across p1 & p2 must NOT be double-counted!
+            p1.write_text(json.dumps({
+                "data": [{"id": "101", "author_id": "10", "created_at": "2026-12-23T22:50:00Z", "text": "hello"}],
+                "includes": {"users": [{"id": "10", "username": "alice"}]},
+                "meta": {"result_count": 1, "next_token": "tok2"},
+            }), encoding="utf-8")
+            p2.write_text(json.dumps({
+                "data": [{"id": "101", "author_id": "10", "created_at": "2026-12-23T22:50:00Z", "text": "hello"}],
+                "includes": {"users": [{"id": "10", "username": "alice"}]},
+                "pagination_token": "tok2",
+                "meta": {"result_count": 1},
+            }), encoding="utf-8")
+            spans = []
+            h = dt.datetime(2026, 12, 23, 22, 0, tzinfo=dt.timezone.utc)
+            s_dt = dt.datetime(2026, 12, 23, 22, 44, 8, tzinfo=dt.timezone.utc)
+            e_dt = dt.datetime(2026, 12, 24, 22, 44, 8, tzinfo=dt.timezone.utc)
+            while h < e_dt:
+                bs, be = max(s_dt, h), min(e_dt, h + dt.timedelta(hours=1))
+                spans.append({"start": bs.strftime("%Y-%m-%dT%H:%M:%SZ"), "end": be.strftime("%Y-%m-%dT%H:%M:%SZ"), "tweet_count": 1 if bs == s_dt else 0})
+                h += dt.timedelta(hours=1)
+            self.assertEqual(len(spans), 25)
+            # Duplicate identical canonical span must deduplicate cleanly
+            c_ok = root / "counts_ok.json"
+            c_ok.write_text(json.dumps({"data": spans + [spans[0]], "meta": {"total_tweet_count": 1}}), encoding="utf-8")
+            out_ok = root / "out_ok"
+            b_ok = root / "b_ok.json"
+            proc = subprocess.run([
+                sys.executable, str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                "--profile", "ai", "--list-tag", "ai_list", "--list", str(p1), str(p2),
+                "--counts", str(c_ok), "--start", start_s, "--end", end_s,
+                "--out", str(out_ok), "--export-bundle", str(b_ok),
+            ], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(b_ok.read_text())["run_status"], "complete")
+            self.assertEqual(json.loads((out_ok / "summary.json").read_text())["counts_reconciliation"]["actual_list_total"], 1)
+
+            # 2) Contradictory sub-hour buckets ([10:00,10:30)=1, [10:30,11:00)=1 vs 2 tweets in first half-hour) -> rejected!
+            sub_p = root / "sub_p1.json"
+            sub_p.write_text(json.dumps({
+                "data": [
+                    {"id": "201", "author_id": "10", "created_at": "2026-12-24T10:05:00Z", "text": "a"},
+                    {"id": "202", "author_id": "10", "created_at": "2026-12-24T10:10:00Z", "text": "b"},
+                ],
+                "meta": {"result_count": 2},
+            }), encoding="utf-8")
+            c_sub = root / "counts_sub.json"
+            c_sub.write_text(json.dumps({
+                "data": [
+                    {"start": "2026-12-24T10:00:00Z", "end": "2026-12-24T10:30:00Z", "tweet_count": 1},
+                    {"start": "2026-12-24T10:30:00Z", "end": "2026-12-24T11:00:00Z", "tweet_count": 1},
+                ]
+            }), encoding="utf-8")
+            b_sub = root / "b_sub.json"
+            out_sub = root / "out_sub"
+            subprocess.run([
+                sys.executable, str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                "--profile", "ai", "--list-tag", "ai_list", "--list", str(sub_p),
+                "--counts", str(c_sub), "--start", "2026-12-24T10:00:00Z", "--end", "2026-12-24T11:00:00Z",
+                "--run-status", "complete", "--out", str(out_sub), "--export-bundle", str(b_sub),
+            ], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(b_sub.read_text())["run_status"], "partial")
+            self.assertTrue(any("counts_non_canonical_span" in e for e in json.loads((out_sub / "summary.json").read_text())["counts_reconciliation"]["errors"]))
+
+            # 3) by_ids error page forces partial; page_num: true rejected
+            bad_byids = root / "bad_byids.json"
+            bad_byids.write_text(json.dumps({"errors": [{"detail": "not found"}]}), encoding="utf-8")
+            bool_page = root / "bool_chain.json"
+            bool_page.write_text(json.dumps({"slice_id": "s1", "page_num": True, "data": [], "meta": {"result_count": 0}}), encoding="utf-8")
+            b_err = root / "b_err.json"
+            subprocess.run([
+                sys.executable, str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                "--profile", "ai", "--list-tag", "ai_list", "--list", str(bool_page), "--byids", str(bad_byids),
+                "--start", "2026-12-24T10:00:00Z", "--end", "2026-12-24T11:00:00Z",
+                "--out", str(root / "out_err"), "--export-bundle", str(b_err),
+            ], capture_output=True, text=True, check=True)
+            b_err_doc = json.loads(b_err.read_text())
+            self.assertEqual(b_err_doc["run_status"], "partial")
+            self.assertIn("by_ids", b_err_doc["coverage"]["incomplete_groups"])
+            self.assertIn("ai_list", b_err_doc["coverage"]["incomplete_groups"])
+
+            # 4) check_links.py & check_authors.py: Plan v4 extension-driven + --include-json-txt contract
+            mixed_dir = root / "mixed_work"
+            mixed_dir.mkdir()
+            (mixed_dir / "tweets.json").write_text(json.dumps([
+                {"id": "555", "text": "verified tweet", "author": {"username": "real_alice"}, "fx_quote": {"id": "556", "text": "quoted", "fx_author": {"username": "quoted_bob"}}},
+            ]), encoding="utf-8")
+            # /2/users object with created_at + public_metrics MUST NOT count as fetched tweet!
+            (mixed_dir / "users_resp.json").write_text(json.dumps({
+                "data": [{"id": "777", "username": "only_user", "created_at": "2020-01-01T00:00:00Z", "public_metrics": {"followers_count": 100}}],
+            }), encoding="utf-8")
+            # AI postproc-run.txt shape: starts with '{' followed by non-JSON log line
+            (mixed_dir / "postproc-run.txt").write_text('{"merged_unique_tweets": 1}\nINFO finished successfully\n', encoding="utf-8")
+            # Crypto 2026-12-14..17 legacy wrapped page shape: starts with '{' + trailing tool text
+            (mixed_dir / "legacy_wrapped.txt").write_text('{"data": [{"id": "888", "text": "wrapped"}]} [bytes omitted]\n', encoding="utf-8")
+            # digest.md containing unverified external status link (must NOT count as evidence!)
+            (mixed_dir / "digest.md").write_text("See https://x.com/fake/status/999\n", encoding="utf-8")
+
+            good_brief = root / "good_brief.md"
+            good_brief.write_text("Main: https://x.com/real_alice/status/555 and https://x.com/quoted_bob/status/556\n", encoding="utf-8")
+
+            # Default directory walk skips .txt/.md cleanly and passes!
+            for tool in ("check_links.py", "check_authors.py"):
+                r_ok = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), str(good_brief), str(mixed_dir)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_ok.returncode, 0, f"{tool}: {r_ok.stdout} {r_ok.stderr}")
+                doc = json.loads(r_ok.stdout)
+                self.assertTrue(doc["ok"])
+                self.assertEqual(doc["structured_files_parsed"], 2)
+                self.assertTrue(any("postproc-run.txt" in x for x in doc["ignored_non_structured_files"]))
+                self.assertTrue(any("legacy_wrapped.txt" in x for x in doc["ignored_non_structured_files"]))
+
+            # --include-json-txt on mixed_dir MUST fail closed on postproc-run.txt & legacy_wrapped.txt
+            for tool in ("check_links.py", "check_authors.py"):
+                r_strict = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), "--include-json-txt", str(good_brief), str(mixed_dir)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_strict.returncode, 1, tool)
+                self.assertTrue(len(json.loads(r_strict.stdout)["parse_errors"]) >= 2)
+
+            # Pure JSON .txt directory (Crypto 2026-12-24 shape): fails closed in default walk (0 structured files), passes with --include-json-txt or explicit .txt!
+            txt_only_dir = root / "crypto_2026_12_24"
+            txt_only_dir.mkdir()
+            pure_txt = txt_only_dir / "list_p1.txt"
+            pure_txt.write_text(json.dumps({"data": [{"id": "555", "text": "t", "author_id": "10"}], "includes": {"users": [{"id": "10", "username": "real_alice"}]}}), encoding="utf-8")
+            brief_555 = root / "brief_555.md"
+            brief_555.write_text("https://x.com/real_alice/status/555\n", encoding="utf-8")
+            for tool in ("check_links.py", "check_authors.py"):
+                r_def = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), str(brief_555), str(txt_only_dir)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_def.returncode, 1)
+                self.assertEqual(json.loads(r_def.stdout)["structured_files_parsed"], 0)
+                r_opt = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), "--include-json-txt", str(brief_555), str(txt_only_dir)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_opt.returncode, 0, r_opt.stdout)
+                r_exp = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), str(brief_555), str(pure_txt)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_exp.returncode, 0, r_exp.stdout)
+
+            # Reject /2/users id (777), digest.md id (999), fabricated id (404), and /i/web/status/555
+            bad_brief = root / "bad_brief.md"
+            bad_brief.write_text("https://x.com/only_user/status/777 https://x.com/fake/status/999 https://x.com/i/web/status/555\n", encoding="utf-8")
+            r_cl_bad = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / "check_links.py"), str(bad_brief), str(mixed_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r_cl_bad.returncode, 1)
+            self.assertEqual(json.loads(r_cl_bad.stdout)["missing_from_assets"], ["777", "999"])
+            r_ca_bad = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / "check_authors.py"), str(bad_brief), str(mixed_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r_ca_bad.returncode, 1)
+            ca_doc = json.loads(r_ca_bad.stdout)
+            self.assertEqual(len(ca_doc["unverified_pairs"]), 2)
+            self.assertEqual(len(ca_doc["anonymous_links"]), 1)
+
+            # Empty .jsonl and explicit .md file fail closed into parse_errors
+            empty_jsonl = root / "empty.jsonl"
+            empty_jsonl.write_text("\n   \n", encoding="utf-8")
+            for tool in ("check_links.py", "check_authors.py"):
+                r_ej = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), str(brief_555), str(empty_jsonl)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_ej.returncode, 1)
+                self.assertTrue(json.loads(r_ej.stdout)["parse_errors"])
+                r_md = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), str(brief_555), str(mixed_dir / "digest.md")], capture_output=True, text=True, check=False)
+                self.assertEqual(r_md.returncode, 1)
+                self.assertTrue(json.loads(r_md.stdout)["parse_errors"])
+
+    def test_ws4_config_preflight_cli_symlink_box_root_and_export_roster(self) -> None:
+        base_yaml = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "profiles").mkdir()
+            (root / "rosters").mkdir()
+            (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            # 1) Trailing slash in box_workdir normalizes cleanly; invalid paths, collisions, string 'false', bad max_results rejected
+            ok_raw = copy.deepcopy(base_yaml)
+            ok_raw["profile"] = "demo"
+            ok_raw["paths"]["roster_file"] = "rosters/demo.json"
+            ok_raw["grok_box"]["box_workdir"] = "/home/box/demo-daily/"
+            ok_raw["xurl"]["max_results"] = 50
+            loaded_ok = xwire_config.validate_profile(ok_raw, project_root=root)
+            self.assertEqual(loaded_ok["grok_box"]["box_workdir"], "/home/box/demo-daily")
+            self.assertEqual(xwire_config.to_xurl_profile_dict(loaded_ok)["list_max_results"], 50)
+
+            for mut_fn in (
+                lambda d: d["grok_box"].__setitem__("box_workdir", "/home/box/../escape"),
+                lambda d: d["grok_box"]["runtime_deps"][0].__setitem__("required", "false"),
+                lambda d: d["grok_box"].__setitem__("box_roster_path", d["grok_box"]["runtime_deps"][0]["box_target_path"]),
+                lambda d: d["xurl"].__setitem__("max_results", 5),
+                lambda d: d["xurl"].__setitem__("max_results", True),
+            ):
+                bad = copy.deepcopy(ok_raw)
+                mut_fn(bad)
+                with self.assertRaises(xwire_config.ConfigError):
+                    xwire_config.validate_profile(bad, project_root=root)
+
+            # 2) Render + verify_box_preflight rejects string 'false', missing Box roster, required_dep_names, --box-root symlink escape
+            prof_yml = root / "profiles" / "demo.yaml"
+            prof_yml.write_text(yaml.safe_dump(ok_raw, sort_keys=False), encoding="utf-8")
+            loaded = xwire_config.load_profile(profile_file=prof_yml, project_root=root)
+            res = render_prompt.render_profile(loaded, project_root=root, out_dir=root / "build")
+            manifest = res["manifest"]
+            self.assertIn("box_target_path", manifest["roster"])
+
+            # Malformed runtime_deps entry & string 'false' handled safely into blocking_errors (never crashes!)
+            m_mal = copy.deepcopy(manifest)
+            m_mal["runtime_deps"].append("not_a_dict")
+            m_mal["runtime_deps"][0]["required"] = "false"
+            pf_mal = render_prompt.verify_box_preflight(m_mal, lambda _: None, repo_root=root, expected_profile=loaded)
+            self.assertFalse(pf_mal["ok"])
+            self.assertTrue(any("non-boolean" in e for e in pf_mal["blocking_errors"]))
+
+            # CLI --verify-preflight with --box-root valid vs symlink escape
+            box_root = root / "sim_box"
+            def _stage(bp: str, src: Path):
+                dst = box_root / bp.lstrip("/")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+            _stage(manifest["prompt"]["box_target_path"], Path(res["prompt_path"]))
+            _stage(manifest["roster"]["box_target_path"], root / manifest["roster"]["source_in_repo"])
+            for dep in manifest["runtime_deps"]:
+                _stage(dep["box_target_path"], root / dep["source_in_repo"])
+
+            with mock.patch.object(xwire_config, "PROJECT_ROOT", root):
+                buf_pf = io.StringIO()
+                with contextlib.redirect_stdout(buf_pf):
+                    render_prompt.main(["--verify-preflight", res["manifest_path"], "--box-root", str(box_root)])
+                pf_cli = json.loads(buf_pf.getvalue())
+                self.assertTrue(pf_cli["ok"], pf_cli)
+                self.assertEqual(pf_cli["mode"], "box_root")
+
+                # Replace roster on Box with symlink pointing outside -> must exit 1!
+                roster_on_box = box_root / manifest["roster"]["box_target_path"].lstrip("/")
+                ext_target = root / "outside_roster.json"
+                shutil.copyfile(roster_on_box, ext_target)
+                roster_on_box.unlink()
+                os.symlink(ext_target, roster_on_box)
+                with self.assertRaises(SystemExit) as cm_sym, contextlib.redirect_stdout(io.StringIO()):
+                    render_prompt.main(["--verify-preflight", res["manifest_path"], "--box-root", str(box_root)])
+                self.assertEqual(cm_sym.exception.code, 1)
+
+            # 3) CLI --export-roster (fallback rejects --complete-snapshot; markdown_table accepts)
+            fb_md = root / "fb.md"
+            fb_md.write_text("from:alice from:bob\n", encoding="utf-8")
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                render_prompt.main(["--export-roster", str(fb_md), "--roster-out", str(root / "out_fb.json"), "--profile", "demo", "--list-id", "12345", "--complete-snapshot"])
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                render_prompt.main(["--export-roster", str(fb_md), "--roster-out", str(root / "out_fb.json"), "--profile", "demo", "--list-id", "12345"])
+            fb_doc = json.loads((root / "out_fb.json").read_text())
+            self.assertEqual(fb_doc["parse_mode"], "from_regex_fallback")
+            self.assertEqual(fb_doc["roster_completeness"], "partial_seed")
+
+            tbl_md = root / "tbl.md"
+            tbl_md.write_text("| Handle | Note |\n| --- | --- |\n| @alice | A |\n| @bob | B |\n", encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                render_prompt.main(["--export-roster", str(tbl_md), "--roster-out", str(root / "out_tbl.json"), "--profile", "demo", "--list-id", "12345", "--complete-snapshot"])
+            tbl_doc = json.loads((root / "out_tbl.json").read_text())
+            self.assertEqual(tbl_doc["parse_mode"], "markdown_table")
+            self.assertEqual(tbl_doc["roster_completeness"], "complete_snapshot")
+
+            # 4) CLI --check-drift returns 0 when matched, 2 when drifted
+            sync_dir = root / "sync_state"
+            sync_dir.mkdir()
+            prompt_file = Path(res["prompt_path"])
+            prompt_txt = prompt_file.read_text(encoding="utf-8")
+            (sync_dir / "demo.json").write_text(json.dumps({"last_verified_box_sha256": render_prompt.sha256_bytes(prompt_txt.encode("utf-8")), "last_verified_box_text": prompt_txt}), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                render_prompt.main(["--check-drift", "demo", "--box-prompt-file", str(prompt_file), "--sync-state-dir", str(sync_dir)])
+            drifted_file = root / "drifted.md"
+            drifted_file.write_text(prompt_txt + "\n# local edit\n", encoding="utf-8")
+            with self.assertRaises(SystemExit) as cm_dr, contextlib.redirect_stdout(io.StringIO()):
+                render_prompt.main(["--check-drift", "demo", "--box-prompt-file", str(drifted_file), "--sync-state-dir", str(sync_dir)])
+            self.assertEqual(cm_dr.exception.code, 2)
 
 
 if __name__ == "__main__":

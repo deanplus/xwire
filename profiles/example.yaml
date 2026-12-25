@@ -21,7 +21,7 @@ paths:
   grok_pack_subdir: "grok-packs/example_ai"        # 锚定 DATA_ROOT（唯一新写与默认读取）
   legacy_grok_pack_subdir: "archive/example_ai"           # 锚定 WIKI_ROOT（迁移期只读 fallback）
   drive_backup_report_dir: "PLACEHOLDER_DRIVE_REPORT_DIR"
-  drive_backup_rule_dir: "PLACEHOLDER_DRIVE_RULE_DIR"
+  drive_backup_rule_dir: "PLACEHOLDER_DRIVE_RULE_DIR"  # 可选
 
 # 3) xurl 付费 X API 采集配置（仅 xurl_daily.py 读取，render_prompt.py 物理剥离整块）
 xurl:
@@ -74,11 +74,13 @@ grok_box:
       box_target_path: "/home/box/example-daily/tools/check_links.py"
       required: false
       fallback_policy: "disclose_manual_link_audit"
+      cli_contract: "tools/check_links.py [--include-json-txt] <brief.md> <assets_dir_or_file...>"
     - name: check_authors
       source_in_repo: "box_tools/check_authors.py"
       box_target_path: "/home/box/example-daily/tools/check_authors.py"
       required: false
       fallback_policy: "disclose_manual_author_audit"
+      cli_contract: "tools/check_authors.py [--include-json-txt] <brief.md> <assets_dir_or_file...>"
   editorial:
     max_chars: 3200
     audience: "面向示例读者的 15 分钟中文日报"

@@ -19,6 +19,11 @@ import uuid
 KEY = "credit_run_id"
 FIELDS = ("total_balance", "prepaid_balance", "free_balance")
 RUN_ID = re.compile(r"[a-f0-9]{32}")
+_PROFILE_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]{1,48}\Z")
+
+
+def _is_valid_profile_name(val: object) -> bool:
+    return isinstance(val, str) and bool(_PROFILE_NAME_RE.fullmatch(val))
 ZERO = Decimal(0)
 POST_RATE = Decimal("0.005")
 USER_RATE = Decimal("0.01")
@@ -489,7 +494,7 @@ def collect_balance_observations(ledger):
             if (
                 doc.get("id") != uid
                 or doc.get("command") not in ("fetch", "query", "lookup-users")
-                or doc.get("profile") not in ("ai", "crypto")
+                or not _is_valid_profile_name(doc.get("profile"))
                 or not isinstance(app, str)
                 or not app.strip()
                 or state not in ("finished", "in_progress")
@@ -767,7 +772,7 @@ def _inspect_dir_receipts(dir_path, entries):
             if (not isinstance(doc, dict)
                     or doc.get("id") != uid
                     or doc.get("command") not in ("fetch", "query", "lookup-users")
-                    or doc.get("profile") not in ("ai", "crypto")
+                    or not _is_valid_profile_name(doc.get("profile"))
                     or not isinstance(doc.get("app"), str) or not doc["app"].strip()
                     or not isinstance(doc.get("before"), dict)):
                 raise ValueError("invalid receipt structure")
@@ -1117,7 +1122,7 @@ def report(ledger, low_balance_usd=None, *, extra_roots=None):
                 raise ValueError("unsafe evidence")
             doc = json.loads(path.read_text(encoding="utf-8"))
             if doc["id"] != uid or doc["command"] not in ("fetch", "query", "lookup-users") or (
-                doc["profile"] not in ("ai", "crypto") or not isinstance(doc["app"], str)
+                not _is_valid_profile_name(doc.get("profile")) or not isinstance(doc["app"], str)
                 or not isinstance(doc["before"]["at"], str)
             ):
                 raise ValueError("invalid evidence")

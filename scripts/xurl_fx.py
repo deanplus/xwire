@@ -601,6 +601,9 @@ def read_article(out_dir, tweet):
 # Stage C: Free FxTwitter user-timeline collection for fx-hybrid list backend
 # ---------------------------------------------------------------------------
 
+_CONTRACT_HTTP = frozenset({400, 401, 403, 405, 422})
+
+
 def _request_endpoint(endpoint, deadline, stopped, *, env=None, noproxy=None):
     """Fetch a bounded public FxTwitter v2 endpoint with 429 circuit breaker."""
     for attempt in range(2):
@@ -636,6 +639,8 @@ def _request_endpoint(endpoint, deadline, stopped, *, env=None, noproxy=None):
                     stopped.set()
                     return None, "rate_limited"
                 if proc.returncode != 0:
+                    if proc.returncode == 63:
+                        return None, "contract_error:response_too_large"
                     if attempt == 0 and proc.returncode in _RETRY_CURL and not stopped.is_set():
                         time.sleep(min(0.4, max(0.0, deadline - time.monotonic())))
                         continue
@@ -648,9 +653,12 @@ def _request_endpoint(endpoint, deadline, stopped, *, env=None, noproxy=None):
                         time.sleep(min(0.4, max(0.0, deadline - time.monotonic())))
                         continue
                     return None, f"http_{code_int}"
+                if code_int in _CONTRACT_HTTP:
+                    return None, f"contract_error:http_{code_int}"
                 if code_int != 200:
                     return None, f"http_{code_int}"
-                raw = body.read_bytes()
+                with body.open("rb") as fh:
+                    raw = fh.read(_MAX_RESPONSE + 1)
                 if len(raw) > _MAX_RESPONSE:
                     return None, "contract_error:response_too_large"
                 try:
@@ -661,6 +669,9 @@ def _request_endpoint(endpoint, deadline, stopped, *, env=None, noproxy=None):
                     )
                 except (ValueError, UnicodeDecodeError, OverflowError, RecursionError):
                     return None, "contract_error:bad_json"
+                if isinstance(doc, dict) and type(doc.get("code")) is int and doc["code"] == 429:
+                    stopped.set()
+                    return None, "rate_limited"
                 return doc, None
         except subprocess.TimeoutExpired:
             if attempt == 0 and not stopped.is_set():
@@ -701,7 +712,12 @@ def _parse_fx_created_at(item: dict) -> dt.datetime | None:
 
 
 def _is_fx_retweet(item: dict, text: str) -> bool:
-    if item.get("retweeted_status") or item.get("is_retweet") or item.get("retweeted_tweet"):
+    if (
+        item.get("retweeted_status")
+        or item.get("is_retweet")
+        or item.get("retweeted_tweet")
+        or item.get("reposted_by") is not None
+    ):
         return True
     if text.startswith("RT @"):
         return True
@@ -759,6 +775,7 @@ def parse_handle_timeline(
     """
     if not isinstance(doc, dict):
         raise ValueError("timeline_doc_not_dict")
+    _public(doc)
     code = doc.get("code")
     if code is not None and (type(code) is not int or code != 200):
         raise ValueError(f"timeline_bad_code:{code}")
@@ -784,6 +801,14 @@ def parse_handle_timeline(
 
     for item in raw_items:
         if not isinstance(item, dict):
+            malformed_items += 1
+            continue
+        try:
+            _public(item)
+        except ValueError:
+            malformed_items += 1
+            continue
+        if _incomplete(item):
             malformed_items += 1
             continue
         tid = str(item.get("id") or "")
@@ -814,6 +839,12 @@ def parse_handle_timeline(
             continue
 
         author_obj = item.get("author") if isinstance(item.get("author"), dict) else {}
+        if author_obj:
+            try:
+                _public(author_obj)
+            except ValueError:
+                malformed_items += 1
+                continue
         author_id = str(
             author_obj.get("id")
             or author_obj.get("rest_id")
@@ -828,18 +859,48 @@ def parse_handle_timeline(
         ).strip().lstrip("@")
         if not _handle(screen_name):
             screen_name = handle
+        author_name = display_text(str(author_obj.get("name") or "")).strip()
         if _id(author_id) and _handle(screen_name) and author_entry is None:
-            author_entry = {"author_id": author_id, "username": screen_name}
+            author_entry = {
+                "author_id": author_id,
+                "username": screen_name,
+                "name": author_name,
+            }
 
         pm_raw = item.get("public_metrics") if isinstance(item.get("public_metrics"), dict) else {}
         public_metrics = {
             "like_count": _int_metric(pm_raw.get("like_count", item.get("likes", 0))),
-            "retweet_count": _int_metric(pm_raw.get("retweet_count", item.get("retweets", 0))),
+            "retweet_count": _int_metric(
+                pm_raw.get("retweet_count", item.get("reposts", item.get("retweets", 0)))
+            ),
             "reply_count": _int_metric(pm_raw.get("reply_count", item.get("replies", 0))),
             "quote_count": _int_metric(pm_raw.get("quote_count", item.get("quotes", 0))),
             "bookmark_count": _int_metric(pm_raw.get("bookmark_count", item.get("bookmarks", 0))),
             "impression_count": _int_metric(pm_raw.get("impression_count", item.get("views", 0))),
         }
+
+        merged_urls: list[dict] = []
+        seen_url_pairs: set[tuple[str, str]] = set()
+        raw_entities = item.get("entities")
+        if isinstance(raw_entities, dict) and isinstance(raw_entities.get("urls"), list):
+            for u_obj in raw_entities["urls"]:
+                if isinstance(u_obj, dict):
+                    u_orig = u_obj.get("url")
+                    u_exp = u_obj.get("expanded_url")
+                    key = (str(u_orig or ""), str(u_exp or ""))
+                    if key not in seen_url_pairs:
+                        seen_url_pairs.add(key)
+                        merged_urls.append(dict(u_obj))
+        if isinstance(raw_text_obj, dict) and isinstance(raw_text_obj.get("facets"), list):
+            for facet in raw_text_obj["facets"]:
+                if not isinstance(facet, dict) or facet.get("type") not in ("url", "media"):
+                    continue
+                original, expanded = facet.get("original"), facet.get("replacement")
+                if _url(original) and _url(expanded):
+                    key = (original, expanded)
+                    if key not in seen_url_pairs:
+                        seen_url_pairs.add(key)
+                        merged_urls.append({"url": original, "expanded_url": expanded})
 
         tw_out: dict = {
             "id": tid,
@@ -847,6 +908,12 @@ def parse_handle_timeline(
             "created_at": created_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
             "public_metrics": public_metrics,
             "username": screen_name,
+            "provider": "fxtwitter",
+            "fx_author": {
+                "username": screen_name,
+                "name": author_name,
+                "source": "fxtwitter",
+            },
             "source_backend": "fxtwitter_timeline",
         }
         if _id(author_id):
@@ -856,15 +923,26 @@ def parse_handle_timeline(
             tw_out["conversation_id"] = conv_id
         if isinstance(item.get("referenced_tweets"), list):
             tw_out["referenced_tweets"] = item["referenced_tweets"]
-        if isinstance(item.get("entities"), dict):
-            tw_out["entities"] = item["entities"]
+        if isinstance(raw_entities, dict):
+            ent_copy = dict(raw_entities)
+            if merged_urls:
+                ent_copy["urls"] = merged_urls
+            tw_out["entities"] = ent_copy
+        elif merged_urls:
+            tw_out["entities"] = {"urls": merged_urls}
+        if item.get("is_note_tweet") is True:
+            tw_out["note_tweet"] = {"text": text, "entities": {"urls": list(merged_urls)}}
         tweets.append(tw_out)
 
     if len(raw_items) > 0 and malformed_items > 0:
         raise ValueError(
             f"contract_malformed_items:{malformed_items}/{len(raw_items)}"
         )
-    truncated = bool(len(raw_items) > 0 and oldest_dt is not None and oldest_dt >= start_utc)
+    doc_incomplete = _incomplete(doc)
+    truncated = bool(
+        (len(raw_items) > 0 and oldest_dt is not None and oldest_dt >= start_utc)
+        or (doc_incomplete and (oldest_dt is None or oldest_dt >= start_utc))
+    )
     return {
         "tweets": tweets,
         "author_entry": author_entry,
@@ -1029,6 +1107,7 @@ def fetch_handle_timelines(
         if isinstance(ae, dict) and _id(ae.get("author_id")) and _handle(ae.get("username")):
             authors[ae["author_id"]] = {
                 "username": ae["username"],
+                "name": str(ae.get("name") or ""),
                 "source": "fxtwitter",
                 "updated_at": now_iso,
             }
@@ -1036,6 +1115,16 @@ def fetch_handle_timelines(
             tid = tw.get("id")
             if tid and tid not in tweets_by_id:
                 tweets_by_id[tid] = tw
+
+    if (
+        len(succeeded_handles) == 0
+        and len(failed_handles) > 0
+        and all(errors.get(h) in ("http_404", "http_410") for h in failed_handles)
+    ):
+        for h in failed_handles:
+            errors[h] = f"contract_error:all_handles_{errors[h]}"
+            contract_error_handles.append(h)
+        failed_handles = []
 
     return {
         "tweets": list(tweets_by_id.values()),

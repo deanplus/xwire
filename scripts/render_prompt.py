@@ -261,6 +261,10 @@ def render_profile(
     dep_records: list[dict[str, Any]] = []
     dep_hashes: dict[str, str] = {}
     for dep in sanitized_ctx["grok_box"].get("runtime_deps") or []:
+        if type(dep.get("required")) is not bool:
+            raise RenderError(
+                f"Runtime dependency {dep.get('name')!r} has non-boolean required flag: {dep.get('required')!r}"
+            )
         src_path = Path(dep["resolved_source_path"])
         if not src_path.is_file():
             raise RenderError(f"Runtime dependency source not found: {src_path}")
@@ -269,7 +273,7 @@ def render_profile(
         if isinstance(declared_sha, str) and declared_sha.strip():
             declared_norm = declared_sha.strip().lower()
             if declared_norm != digest:
-                if bool(dep.get("required", False)):
+                if dep["required"]:
                     raise RenderError(
                         f"Required runtime dependency declared SHA-256 mismatch for {dep['name']}: "
                         f"declared={declared_norm[:12]} actual={digest[:12]}"
@@ -282,7 +286,7 @@ def render_profile(
             "source_in_repo": dep["source_in_repo"],
             "box_target_path": dep["box_target_path"],
             "sha256": digest,
-            "required": bool(dep.get("required", False)),
+            "required": dep["required"],
             "fallback_policy": dep.get("fallback_policy", "disclose"),
             "cli_contract": dep.get("cli_contract", ""),
         }
@@ -305,8 +309,23 @@ def render_profile(
     paths = sanitized_ctx["paths"]
     si = sanitized_ctx["source_identity"]
     manifest_name = f"manifest-{profile_name}.json"
-    box_workdir = str(box.get("box_workdir") or f"/home/box/{profile_name}-daily").rstrip("/")
-    manifest_box_target_path = f"{box_workdir}/{manifest_name}"
+    box_workdir = xwire_config._validate_canonical_box_path(
+        box.get("box_workdir") or f"/home/box/{profile_name}-daily",
+        "grok_box.box_workdir",
+    )
+    box_prompt_filename = str(box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md")
+    manifest_box_target_path = xwire_config._validate_canonical_box_path(
+        box.get("manifest_box_target_path") or f"{box_workdir}/{manifest_name}",
+        "grok_box.manifest_box_target_path",
+    )
+    prompt_box_target_path = xwire_config._validate_canonical_box_path(
+        box.get("prompt_box_target_path") or f"{box_workdir}/{box_prompt_filename}",
+        "grok_box.prompt_box_target_path",
+    )
+    box_roster_path = xwire_config._validate_canonical_box_path(
+        box.get("box_roster_path") or f"{box_workdir}/rosters/{roster_abs.name}",
+        "grok_box.box_roster_path",
+    )
     hourly_reconciliation_b3_note = (
         "（本配置要求按小时计数对账：传入全部 `--counts c1.json c2.json ...`）"
         if cp.get("require_hourly_reconciliation")
@@ -321,7 +340,6 @@ def render_profile(
     max_chars = ed.get("max_chars")
     max_chars_hint = f"全文不超过 {max_chars} 汉字；平淡日缩短篇幅，禁止凑数。" if max_chars else "平淡日缩短篇幅，禁止凑数。"
 
-    box_prompt_filename = str(box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md")
     xwire_repo_display = _display_host_path(str(proj))
     grok_pack_dir_display = _display_host_path(str(validated_profile["paths"]["grok_pack_dir"])).rstrip("/")
 
@@ -332,6 +350,8 @@ def render_profile(
         .replace("{{grok_pack_subdir}}", paths["grok_pack_subdir"])
         .replace("{{grok_pack_dir_display}}", grok_pack_dir_display)
         .replace("{{manifest_box_target_path}}", manifest_box_target_path)
+        .replace("{{roster_box_target_path}}", box_roster_path)
+        .replace("{{roster_file}}", paths["roster_file"])
         .replace("{{hourly_reconciliation_b3_note}}", hourly_reconciliation_b3_note)
         .replace("{{list_tag_prefix}}", si["list_tag_prefix"])
         .replace("{{xwire_repo_display}}", xwire_repo_display)
@@ -423,7 +443,7 @@ def render_profile(
         "manifest_box_target_path": manifest_box_target_path,
         "prompt": {
             "build_file": prompt_filename,
-            "box_target_path": f"{box_workdir}/{box.get('box_prompt_filename', prompt_filename)}",
+            "box_target_path": prompt_box_target_path,
             "sha256": prompt_sha256,
             "bytes": len(rendered_bytes),
             "chars": len(rendered),
@@ -433,6 +453,7 @@ def render_profile(
         },
         "roster": {
             "source_in_repo": paths["roster_file"],
+            "box_target_path": box_roster_path,
             "exists": roster_abs.is_file(),
             "sha256": roster_sha256,
         },
@@ -473,6 +494,7 @@ def verify_box_preflight(
     box_file_resolver: Any,
     *,
     verify_prompt: bool = True,
+    verify_roster_on_box: bool = True,
     repo_root: Path | None = None,
     expected_profile: dict[str, Any] | None = None,
     required_dep_names: tuple[str, ...] = ("process_x_pages",),
@@ -480,14 +502,21 @@ def verify_box_preflight(
     """Verify roster integrity, rendered prompt, declared hashes, and Box runtime deps.
 
     `box_file_resolver(box_target_path: str) -> bytes | None` reads target files on Box.
-    Fail-closed by default: even when `repo_root` and `expected_profile` are omitted,
-    anchors to `xwire_config.PROJECT_ROOT`, loads `profiles/<profile>.yaml`, verifies the
-    on-disk roster file (handle count + SHA-256), and enforces every `required: true`
-    runtime dependency declared in that profile.
+    Fail-closed by default: anchors to `xwire_config.PROJECT_ROOT`, validates canonical
+    Box paths, rejects non-boolean `required` flags, path collisions, rogue deps, and
+    missing/tampered Box roster/prompt/deps.
     """
     blocking_errors: list[str] = []
     degraded_disclosures: list[dict[str, str]] = []
     verified: list[str] = []
+
+    if not isinstance(manifest, dict):
+        return {
+            "ok": False,
+            "verified": [],
+            "blocking_errors": ["Manifest must be a JSON object (fail-closed)"],
+            "degraded_disclosures": [],
+        }
 
     if repo_root is not None:
         effective_repo_root = Path(repo_root).resolve()
@@ -522,7 +551,6 @@ def verify_box_preflight(
                     f"from {effective_repo_root} (fail-closed): {exc}"
                 )
 
-    # Enforce exact profile identity match on BOTH explicit and default-loaded branches
     if effective_profile is not None:
         exp_pname = effective_profile.get("profile")
         if not isinstance(manifest_profile, str) or manifest_profile != exp_pname:
@@ -531,7 +559,6 @@ def verify_box_preflight(
             )
             effective_profile = None
 
-    # Fail closed immediately when no trusted profile anchor is available (no resolver calls, no verified items)
     if effective_profile is None:
         return {
             "ok": False,
@@ -540,23 +567,166 @@ def verify_box_preflight(
             "degraded_disclosures": degraded_disclosures,
         }
 
-    # 1. Roster integrity check (manifest metadata + authoritative profile + actual on-disk file)
+    # Resolve trusted canonical Box target paths from effective_profile
+    box_cfg = effective_profile.get("grok_box") or {}
+    exp_roster_rel = (effective_profile.get("paths") or {}).get("roster_file")
+    try:
+        exp_workdir = xwire_config._validate_canonical_box_path(
+            box_cfg.get("box_workdir") or f"/home/box/{effective_profile['profile']}-daily",
+            "profile.grok_box.box_workdir",
+        )
+        exp_prompt_filename = box_cfg.get("box_prompt_filename") or f"grok-bot-{effective_profile['profile']}.md"
+        exp_manifest_target = xwire_config._validate_canonical_box_path(
+            box_cfg.get("manifest_box_target_path") or f"{exp_workdir}/manifest-{effective_profile['profile']}.json",
+            "profile.grok_box.manifest_box_target_path",
+        )
+        exp_prompt_target = xwire_config._validate_canonical_box_path(
+            box_cfg.get("prompt_box_target_path") or f"{exp_workdir}/{exp_prompt_filename}",
+            "profile.grok_box.prompt_box_target_path",
+        )
+        exp_roster_target = xwire_config._validate_canonical_box_path(
+            box_cfg.get("box_roster_path")
+            or f"{exp_workdir}/rosters/{Path(str(exp_roster_rel or 'roster.json')).name}",
+            "profile.grok_box.box_roster_path",
+        )
+    except xwire_config.ConfigError as exc:
+        blocking_errors.append(f"Authoritative profile Box path configuration invalid: {exc}")
+        return {
+            "ok": False,
+            "verified": [],
+            "blocking_errors": blocking_errors,
+            "degraded_disclosures": degraded_disclosures,
+        }
+
+    # Bind manifest_box_target_path
+    m_manifest_target_raw = manifest.get("manifest_box_target_path")
+    manifest_target_norm: str | None = None
+    try:
+        manifest_target_norm = xwire_config._validate_canonical_box_path(
+            m_manifest_target_raw, "manifest.manifest_box_target_path"
+        )
+        if manifest_target_norm != exp_manifest_target:
+            blocking_errors.append(
+                f"Manifest manifest_box_target_path mismatch: manifest={manifest_target_norm!r} "
+                f"expected={exp_manifest_target!r}"
+            )
+    except xwire_config.ConfigError as exc:
+        blocking_errors.append(f"Invalid manifest_box_target_path: {exc}")
+
+    # Track all canonical Box targets across manifest/prompt/roster/runtime_deps for collision detection
+    seen_targets: dict[str, str] = {}
+    colliding_owners: set[str] = set()
+
+    def _register_target(owner: str, norm_path: str) -> None:
+        if norm_path in seen_targets:
+            prev = seen_targets[norm_path]
+            blocking_errors.append(
+                f"Box target path collision: {norm_path!r} claimed by both {prev} and {owner}"
+            )
+            colliding_owners.add(prev)
+            colliding_owners.add(owner)
+        else:
+            seen_targets[norm_path] = owner
+
+    if manifest_target_norm is not None:
+        _register_target("manifest", manifest_target_norm)
+
+    # Pre-validate prompt & roster target paths for collision detection before verifying
     roster = manifest.get("roster")
+    roster_target_norm: str | None = None
+    if isinstance(roster, dict) and roster.get("box_target_path") is not None:
+        try:
+            roster_target_norm = xwire_config._validate_canonical_box_path(
+                roster.get("box_target_path"), "manifest.roster.box_target_path"
+            )
+            _register_target("roster", roster_target_norm)
+        except xwire_config.ConfigError as exc:
+            blocking_errors.append(f"Invalid manifest roster box_target_path: {exc}")
+
+    prompt_meta = manifest.get("prompt")
+    prompt_target_norm: str | None = None
+    if isinstance(prompt_meta, dict) and prompt_meta.get("box_target_path") is not None:
+        try:
+            prompt_target_norm = xwire_config._validate_canonical_box_path(
+                prompt_meta.get("box_target_path"), "manifest.prompt.box_target_path"
+            )
+            _register_target("prompt", prompt_target_norm)
+        except xwire_config.ConfigError as exc:
+            blocking_errors.append(f"Invalid manifest prompt box_target_path: {exc}")
+
+    # Pre-validate runtime_deps structure, types, duplicates, and collisions
+    raw_deps = manifest.get("runtime_deps")
+    if not isinstance(raw_deps, list) or len(raw_deps) == 0:
+        blocking_errors.append("Manifest runtime_deps is missing or empty")
+        raw_deps = []
+
+    deps_by_name: dict[str, dict[str, Any]] = {}
+    dep_target_norm: dict[str, str] = {}
+    rejected_deps: set[str] = set()
+    for idx, dep in enumerate(raw_deps):
+        if not isinstance(dep, dict):
+            blocking_errors.append(f"Malformed manifest runtime_deps[{idx}]: expected JSON object")
+            continue
+        name = dep.get("name")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name != name.strip()
+            or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in name)
+        ):
+            blocking_errors.append(f"Malformed manifest runtime_deps[{idx}]: invalid name {name!r}")
+            continue
+        if name in deps_by_name:
+            blocking_errors.append(f"Duplicate runtime dependency in manifest: {name}")
+            rejected_deps.add(name)
+            continue
+        deps_by_name[name] = dep
+        if type(dep.get("required")) is not bool:
+            blocking_errors.append(
+                f"Manifest runtime dependency {name} has non-boolean required flag: {dep.get('required')!r}"
+            )
+            rejected_deps.add(name)
+        if not isinstance(dep.get("source_in_repo"), str) or not str(dep.get("source_in_repo")).strip():
+            blocking_errors.append(f"Manifest runtime dependency {name} missing valid source_in_repo")
+            rejected_deps.add(name)
+        try:
+            norm_dep_target = xwire_config._validate_canonical_box_path(
+                dep.get("box_target_path"), f"manifest.runtime_deps[{name}].box_target_path"
+            )
+            dep_target_norm[name] = norm_dep_target
+            _register_target(f"runtime_deps[{name}]", norm_dep_target)
+        except xwire_config.ConfigError as exc:
+            blocking_errors.append(f"Manifest runtime dependency {name} has invalid box_target_path: {exc}")
+            rejected_deps.add(name)
+
+    for owner in colliding_owners:
+        if owner.startswith("runtime_deps[") and owner.endswith("]"):
+            rejected_deps.add(owner[len("runtime_deps[") : -1])
+
+    # 1. Roster integrity check (manifest metadata + authoritative profile + disk + Box)
     if (
         not isinstance(roster, dict)
-        or not roster.get("exists")
+        or roster.get("exists") is not True
         or not _is_valid_sha256(roster.get("sha256"))
         or not isinstance(roster.get("source_in_repo"), str)
         or not str(roster.get("source_in_repo")).strip()
     ):
         blocking_errors.append("Manifest roster is missing or lacks a valid SHA-256")
     else:
-        roster_ok = True
-        exp_roster_rel = (effective_profile.get("paths") or {}).get("roster_file")
+        roster_ok = "roster" not in colliding_owners
         if exp_roster_rel and roster.get("source_in_repo") != exp_roster_rel:
             blocking_errors.append(
                 f"Manifest roster source_in_repo mismatch: manifest={roster.get('source_in_repo')!r} "
                 f"expected={exp_roster_rel!r}"
+            )
+            roster_ok = False
+        if roster_target_norm is None:
+            blocking_errors.append("Manifest roster is missing box_target_path")
+            roster_ok = False
+        elif roster_target_norm != exp_roster_target:
+            blocking_errors.append(
+                f"Manifest roster box_target_path mismatch: manifest={roster_target_norm!r} "
+                f"expected={exp_roster_target!r}"
             )
             roster_ok = False
         try:
@@ -579,109 +749,139 @@ def verify_box_preflight(
                     f"manifest={roster['sha256'][:12]} actual={actual_roster_sha[:12]}"
                 )
                 roster_ok = False
+        if verify_roster_on_box and roster_target_norm == exp_roster_target and "roster" not in colliding_owners:
+            box_roster_bytes = box_file_resolver(exp_roster_target)
+            if box_roster_bytes is None:
+                blocking_errors.append(f"Roster file missing on Box: {exp_roster_target}")
+                roster_ok = False
+            else:
+                box_roster_sha = sha256_bytes(box_roster_bytes)
+                if box_roster_sha != roster["sha256"]:
+                    blocking_errors.append(
+                        f"Roster file SHA-256 mismatch on Box ({exp_roster_target}): "
+                        f"expected={roster['sha256'][:12]} actual={box_roster_sha[:12]}"
+                    )
+                    roster_ok = False
         if roster_ok:
             verified.append("roster")
 
     # 2. Rendered prompt artifact check
-    prompt_meta = manifest.get("prompt")
-    if not isinstance(prompt_meta, dict) or not _is_valid_sha256(prompt_meta.get("sha256")) or not prompt_meta.get("box_target_path"):
+    if (
+        not isinstance(prompt_meta, dict)
+        or not _is_valid_sha256(prompt_meta.get("sha256"))
+        or prompt_target_norm is None
+    ):
         blocking_errors.append("Manifest prompt metadata is incomplete or lacks a valid SHA-256")
     else:
-        prompt_target_ok = True
-        p_target = str(prompt_meta["box_target_path"])
-        box_cfg = effective_profile.get("grok_box") or {}
-        exp_prompt_filename = box_cfg.get("box_prompt_filename") or f"grok-bot-{effective_profile['profile']}.md"
-        exp_prompt_target = f"{box_cfg.get('box_workdir')}/{exp_prompt_filename}"
-        if p_target != exp_prompt_target:
+        prompt_target_ok = "prompt" not in colliding_owners
+        if prompt_target_norm != exp_prompt_target:
             blocking_errors.append(
-                f"Manifest prompt box_target_path mismatch: manifest={p_target!r} expected={exp_prompt_target!r}"
+                f"Manifest prompt box_target_path mismatch: manifest={prompt_target_norm!r} expected={exp_prompt_target!r}"
             )
             prompt_target_ok = False
         if verify_prompt:
             p_expected = str(prompt_meta["sha256"])
-            p_content = box_file_resolver(p_target)
-            if p_content is None:
-                blocking_errors.append(f"Rendered prompt missing on Box: {p_target}")
-            else:
-                p_actual = sha256_bytes(p_content)
-                if p_actual != p_expected:
-                    blocking_errors.append(
-                        f"Rendered prompt SHA-256 mismatch on Box ({p_target}): "
-                        f"expected={p_expected[:12]} actual={p_actual[:12]}"
-                    )
-                elif prompt_target_ok:
-                    verified.append("prompt")
+            p_content = box_file_resolver(exp_prompt_target) if prompt_target_ok else None
+            if prompt_target_ok:
+                if p_content is None:
+                    blocking_errors.append(f"Rendered prompt missing on Box: {exp_prompt_target}")
+                else:
+                    p_actual = sha256_bytes(p_content)
+                    if p_actual != p_expected:
+                        blocking_errors.append(
+                            f"Rendered prompt SHA-256 mismatch on Box ({exp_prompt_target}): "
+                            f"expected={p_expected[:12]} actual={p_actual[:12]}"
+                        )
+                    else:
+                        verified.append("prompt")
 
-    # 3. Runtime dependencies (required-set completeness + on-disk source + declared hash + Box actual hash)
-    deps = manifest.get("runtime_deps")
-    if not isinstance(deps, list) or len(deps) == 0:
-        blocking_errors.append("Manifest runtime_deps is missing or empty")
-        deps = []
-
-    deps_by_name: dict[str, dict[str, Any]] = {}
-    for dep in deps:
-        if isinstance(dep, dict) and isinstance(dep.get("name"), str) and dep["name"]:
-            deps_by_name[dep["name"]] = dep
-
-    rejected_deps: set[str] = set()
+    # 3. Runtime dependencies: full authoritative binding (required + optional), required_dep_names, disk & Box hashes
     exp_deps = (effective_profile.get("grok_box") or {}).get("runtime_deps") or []
+    exp_deps_by_name: dict[str, dict[str, Any]] = {}
+    exp_dep_norm_target: dict[str, str] = {}
     for exp_dep in exp_deps:
-        if not bool(exp_dep.get("required")):
+        if not isinstance(exp_dep, dict) or not isinstance(exp_dep.get("name"), str):
             continue
         ename = exp_dep["name"]
-        mdep = deps_by_name.get(ename)
-        if mdep is None:
-            blocking_errors.append(f"Required runtime dependency missing from manifest: {ename}")
-            rejected_deps.add(ename)
-        elif not bool(mdep.get("required")):
-            blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {ename}")
-            rejected_deps.add(ename)
-        elif mdep.get("box_target_path") != exp_dep.get("box_target_path"):
-            blocking_errors.append(
-                f"Required runtime dependency box_target_path mismatch for {ename}: "
-                f"manifest={mdep.get('box_target_path')!r} expected={exp_dep.get('box_target_path')!r}"
+        exp_deps_by_name[ename] = exp_dep
+        try:
+            exp_dep_norm_target[ename] = xwire_config._validate_canonical_box_path(
+                exp_dep.get("box_target_path"), f"profile.runtime_deps[{ename}].box_target_path"
             )
+        except xwire_config.ConfigError as exc:
+            blocking_errors.append(f"Authoritative profile dep {ename} has invalid box_target_path: {exc}")
             rejected_deps.add(ename)
-        elif mdep.get("source_in_repo") != exp_dep.get("source_in_repo"):
+
+    # Check every manifest dep against authoritative profile (including optional deps)
+    for mname, mdep in deps_by_name.items():
+        if mname not in exp_deps_by_name:
+            blocking_errors.append(f"Unexpected runtime dependency in manifest not declared by profile: {mname}")
+            rejected_deps.add(mname)
+            continue
+        exp_dep = exp_deps_by_name[mname]
+        if mname in dep_target_norm and mname in exp_dep_norm_target:
+            if dep_target_norm[mname] != exp_dep_norm_target[mname]:
+                blocking_errors.append(
+                    f"Runtime dependency box_target_path mismatch for {mname}: "
+                    f"manifest={dep_target_norm[mname]!r} expected={exp_dep_norm_target[mname]!r}"
+                )
+                rejected_deps.add(mname)
+        if mdep.get("source_in_repo") != exp_dep.get("source_in_repo"):
             blocking_errors.append(
-                f"Required runtime dependency source_in_repo mismatch for {ename}: "
+                f"Runtime dependency source_in_repo mismatch for {mname}: "
                 f"manifest={mdep.get('source_in_repo')!r} expected={exp_dep.get('source_in_repo')!r}"
             )
-            rejected_deps.add(ename)
-        else:
-            exp_decl = exp_dep.get("declared_sha256") or exp_dep.get("expected_sha256") or exp_dep.get("sha256")
-            if isinstance(exp_decl, str) and exp_decl.strip() and mdep.get("sha256") != exp_decl.strip().lower():
+            rejected_deps.add(mname)
+
+    # Enforce profile-required deps & disk hash verification
+    for ename, exp_dep in exp_deps_by_name.items():
+        exp_req = exp_dep.get("required") is True
+        mdep = deps_by_name.get(ename)
+        if exp_req:
+            if mdep is None:
+                blocking_errors.append(f"Required runtime dependency missing from manifest: {ename}")
+                rejected_deps.add(ename)
+                continue
+            if mdep.get("required") is not True:
+                blocking_errors.append(f"Required runtime dependency downgraded to optional in manifest: {ename}")
+                rejected_deps.add(ename)
+                continue
+        if mdep is None or ename in rejected_deps:
+            continue
+        exp_decl = exp_dep.get("declared_sha256") or exp_dep.get("expected_sha256") or exp_dep.get("sha256")
+        if isinstance(exp_decl, str) and exp_decl.strip() and mdep.get("sha256") != exp_decl.strip().lower():
+            if exp_req:
                 blocking_errors.append(
                     f"Required runtime dependency manifest SHA-256 differs from profile for {ename}"
                 )
                 rejected_deps.add(ename)
-            try:
-                dep_src_abs = xwire_config.resolve_anchored_path(
-                    exp_dep["source_in_repo"], effective_repo_root, f"profile.runtime_deps[{ename}].source_in_repo"
-                )
-                if not dep_src_abs.is_file():
-                    blocking_errors.append(f"Required runtime dependency source missing on disk: {exp_dep['source_in_repo']}")
-                    rejected_deps.add(ename)
-                elif _is_valid_sha256(mdep.get("sha256")):
-                    disk_dep_sha = sha256_file(dep_src_abs)
-                    if disk_dep_sha != mdep.get("sha256"):
-                        blocking_errors.append(
-                            f"Required runtime dependency SHA-256 mismatch on disk ({ename}): "
-                            f"manifest={str(mdep.get('sha256'))[:12]} actual={disk_dep_sha[:12]}"
-                        )
-                        rejected_deps.add(ename)
-            except xwire_config.ConfigError as exc:
-                blocking_errors.append(f"Required runtime dependency path invalid on disk ({ename}): {exc}")
+                continue
+        try:
+            dep_src_abs = xwire_config.resolve_anchored_path(
+                exp_dep["source_in_repo"], effective_repo_root, f"profile.runtime_deps[{ename}].source_in_repo"
+            )
+            if not dep_src_abs.is_file():
+                blocking_errors.append(f"Runtime dependency source missing on disk: {exp_dep['source_in_repo']}")
                 rejected_deps.add(ename)
+            elif _is_valid_sha256(mdep.get("sha256")):
+                disk_dep_sha = sha256_file(dep_src_abs)
+                if disk_dep_sha != mdep.get("sha256"):
+                    blocking_errors.append(
+                        f"Runtime dependency SHA-256 mismatch on disk ({ename}): "
+                        f"manifest={str(mdep.get('sha256'))[:12]} actual={disk_dep_sha[:12]}"
+                    )
+                    rejected_deps.add(ename)
+        except xwire_config.ConfigError as exc:
+            blocking_errors.append(f"Runtime dependency path invalid on disk ({ename}): {exc}")
+            rejected_deps.add(ename)
 
-    for dep in deps:
-        name = dep["name"]
-        target = dep["box_target_path"]
-        expected = dep.get("sha256")
-        declared = dep.get("declared_sha256")
-        required = bool(dep.get("required"))
+    for name, dep in deps_by_name.items():
         if name in rejected_deps:
             continue
+        target = dep_target_norm[name]
+        expected = dep.get("sha256")
+        declared = dep.get("declared_sha256")
+        required = dep["required"]
         if not _is_valid_sha256(expected):
             if required:
                 blocking_errors.append(f"Required Box dependency has invalid manifest SHA-256: {name}")
@@ -740,6 +940,21 @@ def verify_box_preflight(
             continue
         verified.append(name)
 
+    # Enforce required_dep_names contract explicitly
+    for req_name in required_dep_names or ():
+        if req_name not in exp_deps_by_name or exp_deps_by_name[req_name].get("required") is not True:
+            blocking_errors.append(
+                f"Mandatory dependency {req_name!r} is not configured as required=true in profile"
+            )
+        elif req_name not in deps_by_name or deps_by_name[req_name].get("required") is not True:
+            blocking_errors.append(
+                f"Mandatory dependency {req_name!r} is not marked required=true in manifest"
+            )
+        elif req_name not in verified:
+            blocking_errors.append(
+                f"Mandatory dependency {req_name!r} failed Box preflight verification"
+            )
+
     return {
         "ok": len(blocking_errors) == 0,
         "verified": verified,
@@ -791,6 +1006,60 @@ def check_box_drift(
     return {"drift_detected": False, "reason": "matched", "sha256": current_sha}
 
 
+def _safe_resolve_under_box_root(box_root: Path, rel_parts: tuple[str, ...]) -> tuple[Path | None, str | None]:
+    """Walk each path segment under box_root, rejecting any symlink or root escape."""
+    root_resolved = box_root.resolve()
+    cur = root_resolved
+    for part in rel_parts:
+        if part in ("", ".", ".."):
+            return None, f"invalid path segment {part!r}"
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"symlink rejected under --box-root: {cur}"
+    try:
+        final = cur.resolve()
+    except OSError as exc:
+        return None, f"unable to resolve path under --box-root: {exc}"
+    if not final.is_relative_to(root_resolved):
+        return None, f"path escapes --box-root: {final}"
+    return final, None
+
+
+def _build_box_root_resolver(
+    box_root: Path,
+    box_workdir: str,
+    escape_errors: list[str],
+):
+    """Build a box_file_resolver strictly confined inside --box-root (rejects symlinks/escape)."""
+    root_resolved = box_root.resolve()
+    norm_workdir = box_workdir.rstrip("/")
+
+    def _resolve(box_target_path: str) -> bytes | None:
+        try:
+            norm = xwire_config._validate_canonical_box_path(box_target_path, "box_target_path")
+        except xwire_config.ConfigError as exc:
+            escape_errors.append(str(exc))
+            return None
+        candidates: list[tuple[str, ...]] = [tuple(norm.lstrip("/").split("/"))]
+        if norm.startswith(norm_workdir + "/"):
+            rel_work = norm[len(norm_workdir) + 1 :]
+            candidates.append(tuple(rel_work.split("/")))
+        for parts in candidates:
+            resolved_p, err = _safe_resolve_under_box_root(root_resolved, parts)
+            if err is not None:
+                escape_errors.append(f"{box_target_path}: {err}")
+                return None
+            if resolved_p is not None and resolved_p.is_file():
+                try:
+                    return resolved_p.read_bytes()
+                except OSError as exc:
+                    escape_errors.append(f"{box_target_path}: read error: {exc}")
+                    return None
+        return None
+
+    return _resolve
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Render deterministic single-file Grok Box prompts.")
     parser.add_argument("--profile", help="Profile name (loads profiles/<name>.yaml)")
@@ -800,7 +1069,178 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--data-root", help="Override DATA_ROOT")
     parser.add_argument("--wiki-root", help="Override WIKI_ROOT")
     parser.add_argument("--include-timestamp", action="store_true", help="Include UTC timestamp in header (non-deterministic)")
+    # Preflight verification CLI
+    parser.add_argument(
+        "--verify-preflight",
+        metavar="MANIFEST_JSON",
+        help="Verify a build/manifest-<profile>.json against authoritative profile and local/Box files",
+    )
+    parser.add_argument(
+        "--box-root",
+        help="Optional local Box root directory for --verify-preflight (strictly symlink- & containment-checked)",
+    )
+    # Drift check CLI
+    parser.add_argument(
+        "--check-drift",
+        metavar="PROFILE",
+        help="Check Box prompt drift against sync-state baseline (exits 2 on drift)",
+    )
+    parser.add_argument(
+        "--box-prompt-file",
+        help="Path to current Box prompt file for --check-drift",
+    )
+    parser.add_argument(
+        "--sync-state-dir",
+        help="Sync state directory for --check-drift (default: DATA_ROOT/xwire-sync-state)",
+    )
+    # Roster export CLI
+    parser.add_argument(
+        "--export-roster",
+        metavar="SOURCE_MD",
+        help="Export a Markdown roster file to structured JSON",
+    )
+    parser.add_argument("--roster-out", help="Output JSON path for --export-roster")
+    parser.add_argument("--list-id", help="List ID metadata for --export-roster")
+    parser.add_argument("--list-label", default="", help="List label metadata for --export-roster")
+    parser.add_argument(
+        "--complete-snapshot",
+        action="store_true",
+        help="Mark exported roster as complete_snapshot (only allowed for markdown_table parses)",
+    )
     args = parser.parse_args(argv)
+
+    if args.verify_preflight:
+        manifest_path = Path(args.verify_preflight)
+        if not manifest_path.is_file():
+            sys.exit(f"Manifest file not found: {manifest_path}")
+        try:
+            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.exit(f"Failed to parse manifest JSON {manifest_path}: {exc}")
+        exp_prof: dict[str, Any] | None = None
+        if args.profile_file:
+            try:
+                exp_prof = xwire_config.load_profile(
+                    profile_file=args.profile_file,
+                    data_root_arg=args.data_root,
+                    wiki_root_arg=args.wiki_root,
+                )
+            except xwire_config.ConfigError as exc:
+                sys.exit(f"Preflight failed to load --profile-file: {exc}")
+        elif isinstance(manifest_doc, dict) and isinstance(manifest_doc.get("profile"), str):
+            try:
+                exp_prof = xwire_config.load_profile(
+                    name=manifest_doc["profile"],
+                    data_root_arg=args.data_root,
+                    wiki_root_arg=args.wiki_root,
+                )
+            except xwire_config.ConfigError:
+                exp_prof = None
+
+        escape_errors: list[str] = []
+        if args.box_root:
+            box_root_p = Path(args.box_root)
+            if not box_root_p.is_dir():
+                sys.exit(f"--box-root directory not found: {box_root_p}")
+            box_wd = (
+                (exp_prof.get("grok_box") or {}).get("box_workdir")
+                if exp_prof is not None
+                else f"/home/box/{manifest_doc.get('profile', 'unknown')}-daily"
+            )
+            resolver = _build_box_root_resolver(box_root_p, str(box_wd), escape_errors)
+            mode_label = "box_root"
+        else:
+            # Verify against local build/ & repo files (never claims remote Box verification)
+            local_map: dict[str, Path] = {}
+            if isinstance(manifest_doc, dict):
+                p_meta = manifest_doc.get("prompt")
+                if isinstance(p_meta, dict) and p_meta.get("box_target_path") and p_meta.get("build_file"):
+                    local_map[str(p_meta["box_target_path"])] = manifest_path.parent / str(p_meta["build_file"])
+                r_meta = manifest_doc.get("roster")
+                if isinstance(r_meta, dict) and r_meta.get("box_target_path") and r_meta.get("source_in_repo"):
+                    local_map[str(r_meta["box_target_path"])] = xwire_config.PROJECT_ROOT / str(r_meta["source_in_repo"])
+                for d_item in manifest_doc.get("runtime_deps") or []:
+                    if isinstance(d_item, dict) and d_item.get("box_target_path") and d_item.get("source_in_repo"):
+                        local_map[str(d_item["box_target_path"])] = xwire_config.PROJECT_ROOT / str(d_item["source_in_repo"])
+
+            def _local_resolver(target: str) -> bytes | None:
+                p = local_map.get(target)
+                if p is None or not p.is_file():
+                    return None
+                return p.read_bytes()
+
+            resolver = _local_resolver
+            mode_label = "local_build_artifacts"
+
+        pf = verify_box_preflight(
+            manifest_doc,
+            resolver,
+            expected_profile=exp_prof,
+        )
+        if escape_errors:
+            pf["blocking_errors"].extend(escape_errors)
+            pf["ok"] = False
+        pf["mode"] = mode_label
+        print(json.dumps(pf, ensure_ascii=False, indent=2))
+        if not pf["ok"]:
+            sys.exit(1)
+        return
+
+    if args.check_drift:
+        if not args.box_prompt_file:
+            parser.error("--check-drift requires --box-prompt-file <path>")
+        box_p = Path(args.box_prompt_file)
+        cur_text = box_p.read_text(encoding="utf-8") if box_p.is_file() else None
+        sync_dir = (
+            Path(args.sync_state_dir)
+            if args.sync_state_dir
+            else (xwire_config.resolve_data_root(args.data_root) / "xwire-sync-state")
+        )
+        drift_res = check_box_drift(
+            profile=args.check_drift,
+            current_box_text=cur_text,
+            sync_state_dir=sync_dir,
+        )
+        print(json.dumps(drift_res, ensure_ascii=False, indent=2))
+        if drift_res.get("drift_detected"):
+            sys.exit(2)
+        return
+
+    if args.export_roster:
+        if not args.roster_out or not args.profile:
+            parser.error("--export-roster requires --roster-out <target.json> and --profile <name>")
+        try:
+            doc = xwire_config.export_roster_json(
+                args.export_roster,
+                args.roster_out,
+                profile=args.profile,
+                list_id=args.list_id,
+                list_label=args.list_label,
+                complete_snapshot=bool(args.complete_snapshot),
+            )
+        except xwire_config.ConfigError as exc:
+            sys.exit(f"Roster export failed: {exc}")
+        if doc.get("parse_mode") != "markdown_table":
+            print(
+                f"WARNING: roster exported using fallback parse_mode={doc.get('parse_mode')!r} "
+                f"(roster_completeness={doc.get('roster_completeness')!r}); review handles before production fx-hybrid.",
+                file=sys.stderr,
+            )
+        print(
+            json.dumps(
+                {
+                    "roster_out": str(Path(args.roster_out).resolve()),
+                    "profile": doc["profile"],
+                    "list_id": doc["list_id"],
+                    "count": doc["count"],
+                    "parse_mode": doc["parse_mode"],
+                    "roster_completeness": doc["roster_completeness"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
 
     targets: list[tuple[str | None, str | None]] = []
     if args.all:

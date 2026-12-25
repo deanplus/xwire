@@ -77,6 +77,25 @@ def validate_finite_nonneg(value: Any, field_name: str) -> float:
     return val
 
 
+def _validate_canonical_box_path(raw: Any, field_name: str) -> str:
+    """Validate and normalize a canonical POSIX absolute Box path (no //, no ./.., no root /)."""
+    if not isinstance(raw, str) or not raw:
+        raise ConfigError(f"{field_name} must be a non-empty canonical POSIX absolute path")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in raw):
+        raise ConfigError(f"{field_name} must not contain whitespace or control characters: {raw!r}")
+    if not raw.startswith("/"):
+        raise ConfigError(f"{field_name} must be an absolute POSIX path starting with '/': {raw!r}")
+    if "//" in raw:
+        raise ConfigError(f"{field_name} must not contain '//': {raw!r}")
+    norm = raw[:-1] if len(raw) > 1 and raw.endswith("/") else raw
+    if norm == "/":
+        raise ConfigError(f"{field_name} cannot be root '/': {raw!r}")
+    parts = norm.split("/")[1:]
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ConfigError(f"{field_name} contains invalid path segment: {raw!r}")
+    return norm
+
+
 def resolve_anchored_path(raw_path: Any, anchor_root: Path, field_name: str) -> Path:
     """Resolve a relative path strictly anchored inside anchor_root (rejects absolute/tilde/.. escape)."""
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -252,6 +271,15 @@ def validate_profile(
         iv = xurl_cfg.get(int_field)
         if isinstance(iv, bool) or not isinstance(iv, int) or iv < 1:
             raise ConfigError(f"xurl.{int_field} must be a positive integer, got {iv!r}")
+    raw_list_mr = xurl_cfg.get("max_results", 100)
+    if raw_list_mr is None:
+        list_max_results = 100
+    else:
+        if type(raw_list_mr) is not int or not (10 <= raw_list_mr <= 100):
+            raise ConfigError(
+                f"xurl.max_results must be an integer between 10 and 100, got {raw_list_mr!r}"
+            )
+        list_max_results = raw_list_mr
     budget_usd = validate_finite_nonneg(xurl_cfg.get("default_budget_usd"), "xurl.default_budget_usd")
     reserve_usd = validate_finite_nonneg(xurl_cfg.get("search_reserve_usd"), "xurl.search_reserve_usd")
     if reserve_usd > budget_usd + 1e-9:
@@ -282,20 +310,89 @@ def validate_profile(
             "grok_box.collection_policy.allow_paid_x_api must be strictly false"
         )
     box_groups = _validate_search_groups(box_cfg.get("search_groups", []), "grok_box.search_groups")
+    raw_box_workdir = box_cfg.get("box_workdir")
+    box_workdir = _validate_canonical_box_path(
+        raw_box_workdir if raw_box_workdir is not None else f"/home/box/{profile_name}-daily",
+        "grok_box.box_workdir",
+    )
+    raw_prompt_fn = box_cfg.get("box_prompt_filename")
+    box_prompt_filename = (
+        raw_prompt_fn if raw_prompt_fn is not None else f"grok-bot-{profile_name}.md"
+    )
+    if (
+        not isinstance(box_prompt_filename, str)
+        or not box_prompt_filename
+        or "/" in box_prompt_filename
+        or box_prompt_filename in (".", "..")
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in box_prompt_filename)
+    ):
+        raise ConfigError(
+            f"grok_box.box_prompt_filename must be a safe single filename, got {box_prompt_filename!r}"
+        )
+    manifest_box_target_path = _validate_canonical_box_path(
+        f"{box_workdir}/manifest-{profile_name}.json",
+        "grok_box.manifest_box_target_path",
+    )
+    prompt_box_target_path = _validate_canonical_box_path(
+        f"{box_workdir}/{box_prompt_filename}",
+        "grok_box.prompt_box_target_path",
+    )
+    raw_box_roster = box_cfg.get("box_roster_path")
+    box_roster_path = _validate_canonical_box_path(
+        raw_box_roster if raw_box_roster is not None else f"{box_workdir}/rosters/{roster_path.name}",
+        "grok_box.box_roster_path",
+    )
+
+    seen_box_targets: dict[str, str] = {}
+    for target_owner, target_val in (
+        ("manifest", manifest_box_target_path),
+        ("prompt", prompt_box_target_path),
+        ("roster", box_roster_path),
+    ):
+        if target_val in seen_box_targets:
+            raise ConfigError(
+                f"Box target path collision: {target_val!r} used by both "
+                f"{seen_box_targets[target_val]} and {target_owner}"
+            )
+        seen_box_targets[target_val] = target_owner
+
     raw_deps = box_cfg.get("runtime_deps", [])
     if not isinstance(raw_deps, list):
         raise ConfigError("grok_box.runtime_deps must be a list")
     resolved_deps: list[dict[str, Any]] = []
+    seen_dep_names: set[str] = set()
     for idx, dep in enumerate(raw_deps):
         if not isinstance(dep, dict):
             raise ConfigError(f"grok_box.runtime_deps[{idx}] must be a mapping")
         dep_name = dep.get("name")
-        if not isinstance(dep_name, str) or not dep_name.strip():
-            raise ConfigError(f"grok_box.runtime_deps[{idx}].name is required")
+        if (
+            not isinstance(dep_name, str)
+            or not dep_name.strip()
+            or dep_name != dep_name.strip()
+            or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in dep_name)
+        ):
+            raise ConfigError(f"grok_box.runtime_deps[{idx}].name must be a valid non-empty identifier")
+        if dep_name in seen_dep_names:
+            raise ConfigError(f"Duplicate grok_box.runtime_deps name: {dep_name!r}")
+        seen_dep_names.add(dep_name)
+        if type(dep.get("required")) is not bool:
+            raise ConfigError(
+                f"grok_box.runtime_deps[{idx}].required must be a boolean, got {dep.get('required')!r}"
+            )
         dep_src = resolve_anchored_path(
             dep.get("source_in_repo"), proj, f"grok_box.runtime_deps[{idx}].source_in_repo"
         )
+        dep_box_target = _validate_canonical_box_path(
+            dep.get("box_target_path"), f"grok_box.runtime_deps[{idx}].box_target_path"
+        )
+        if dep_box_target in seen_box_targets:
+            raise ConfigError(
+                f"Box target path collision: {dep_box_target!r} used by both "
+                f"{seen_box_targets[dep_box_target]} and runtime_deps[{dep_name}]"
+            )
+        seen_box_targets[dep_box_target] = f"runtime_deps[{dep_name}]"
         dep_copy = dict(dep)
+        dep_copy["box_target_path"] = dep_box_target
         declared_sha = dep.get("expected_sha256") if "expected_sha256" in dep else dep.get("sha256")
         if declared_sha is not None:
             if not isinstance(declared_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", declared_sha.strip()):
@@ -340,6 +437,7 @@ def validate_profile(
         "xurl": {
             **xurl_cfg,
             "default_mode": default_mode,
+            "max_results": list_max_results,
             "default_budget_usd": budget_usd,
             "search_reserve_usd": reserve_usd,
             "flex_group_id": flex_group_id,
@@ -348,6 +446,11 @@ def validate_profile(
         },
         "grok_box": {
             **box_cfg,
+            "box_workdir": box_workdir,
+            "box_prompt_filename": box_prompt_filename,
+            "manifest_box_target_path": manifest_box_target_path,
+            "prompt_box_target_path": prompt_box_target_path,
+            "box_roster_path": box_roster_path,
             "search_groups": box_groups,
             "runtime_deps": resolved_deps,
             "editorial": editorial,
@@ -402,6 +505,7 @@ def to_xurl_profile_dict(validated: dict[str, Any]) -> dict[str, Any]:
         "list_id": si["list_id"],
         "list_tag_prefix": si["list_tag_prefix"],
         "list_filter": si["list_filter"],
+        "list_max_results": int(xcfg.get("max_results", 100)),
         "list_max_pages": int(xcfg["list_max_pages"]),
         "gap_max_pages": int(xcfg["gap_max_pages"]),
         "data_root": Path(paths["data_root"]),
@@ -538,6 +642,7 @@ def build_fixture_profiles(
             "list_id": "1000000000000000002",
             "list_tag_prefix": "bot",
             "list_filter": "-is:reply -is:retweet",
+            "list_max_results": 100,
             "list_max_pages": 15,
             "gap_max_pages": 6,
             "work_root": droot / "crypto-daily-xurl",
@@ -563,6 +668,7 @@ def build_fixture_profiles(
             "list_id": "1000000000000000001",
             "list_tag_prefix": "ai_list",
             "list_filter": "-is:reply -is:retweet",
+            "list_max_results": 100,
             "list_max_pages": 10,
             "gap_max_pages": 4,
             "work_root": droot / "ai-daily-xurl",
@@ -584,7 +690,7 @@ def build_fixture_profiles(
     }
 
 
-def _parse_roster_handles_text(raw_text: str, suffix: str, path: Path) -> list[str]:
+def _parse_roster_handles_with_mode(raw_text: str, suffix: str, path: Path) -> tuple[list[str], str]:
     handles: list[str] = []
     seen_lower: set[str] = set()
 
@@ -621,7 +727,7 @@ def _parse_roster_handles_text(raw_text: str, suffix: str, path: Path) -> list[s
                         _add(item.get("handle") or item.get("username") or item.get("screen_name"))
         else:
             raise ConfigError(f"Unsupported JSON roster structure in {path}")
-        return handles
+        return handles, "json"
 
     # Markdown roster parsing: prefer table rows `| [@handle](...) |` or `| @handle |`
     # (skipping literal header cell `@handle`), fallback to `from:<handle>` or bullet `- @handle`.
@@ -636,12 +742,23 @@ def _parse_roster_handles_text(raw_text: str, suffix: str, path: Path) -> list[s
             if cand.lower() == "handle":
                 continue
             _add(cand)
-        return handles
+        return handles, "markdown_table"
 
-    for h in re.findall(r"(?i)\bfrom:([A-Za-z0-9_]{1,15})\b", raw_text):
+    from_matches = re.findall(r"(?i)\bfrom:([A-Za-z0-9_]{1,15})\b", raw_text)
+    for h in from_matches:
         _add(h)
-    for h in re.findall(r"(?m)^\s*[-*]\s+@([A-Za-z0-9_]{1,15})\b", raw_text):
+    bullet_matches = re.findall(r"(?m)^\s*[-*]\s+@([A-Za-z0-9_]{1,15})\b", raw_text)
+    for h in bullet_matches:
         _add(h)
+    if from_matches:
+        return handles, "from_regex_fallback"
+    if bullet_matches:
+        return handles, "bullet_list"
+    return handles, "empty"
+
+
+def _parse_roster_handles_text(raw_text: str, suffix: str, path: Path) -> list[str]:
+    handles, _ = _parse_roster_handles_with_mode(raw_text, suffix, path)
     return handles
 
 
@@ -663,6 +780,76 @@ def load_roster_handles_with_sha256(path: Path | str) -> tuple[list[str], str]:
     return handles, digest
 
 
+def load_roster_for_fx_hybrid(
+    path: Path | str,
+    *,
+    expected_profile: str,
+    expected_list_id: str,
+) -> tuple[list[str], str, dict[str, Any]]:
+    """Single-read roster loader enforcing completeness and identity invariants for fx-hybrid."""
+    path = Path(path)
+    if not path.exists() or not path.is_file():
+        raise ConfigError(f"Roster file not found: {path}")
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"Unable to read roster file {path}: {exc}") from exc
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"Roster file {path} is not valid UTF-8: {exc}") from exc
+    handles, parse_mode = _parse_roster_handles_with_mode(raw_text, path.suffix, path)
+
+    roster_completeness = "unknown"
+    declared_profile: str | None = None
+    declared_list_id: str | None = None
+    declared_parse_mode: str = parse_mode
+    is_complete = False
+
+    if path.suffix.lower() == ".json":
+        doc = json.loads(raw_text)
+        if isinstance(doc, dict):
+            raw_prof = doc.get("profile")
+            if raw_prof is not None and str(raw_prof).strip():
+                declared_profile = str(raw_prof).strip()
+                if declared_profile != expected_profile:
+                    raise ConfigError(
+                        f"Roster profile mismatch in {path.name}: "
+                        f"expected {expected_profile!r}, got {declared_profile!r}"
+                    )
+            raw_lid = doc.get("list_id")
+            if raw_lid is not None and str(raw_lid).strip():
+                declared_list_id = str(raw_lid).strip()
+                if declared_list_id != str(expected_list_id):
+                    raise ConfigError(
+                        f"Roster list_id mismatch in {path.name}: "
+                        f"expected {str(expected_list_id)!r}, got {declared_list_id!r}"
+                    )
+            raw_pm = doc.get("parse_mode")
+            if isinstance(raw_pm, str) and raw_pm.strip():
+                declared_parse_mode = raw_pm.strip()
+            raw_comp = doc.get("roster_completeness")
+            if isinstance(raw_comp, str) and raw_comp.strip():
+                roster_completeness = raw_comp.strip()
+            if roster_completeness == "complete_snapshot":
+                if declared_profile != expected_profile or declared_list_id != str(expected_list_id):
+                    raise ConfigError(
+                        f"Roster {path.name} declares roster_completeness='complete_snapshot' "
+                        f"without matching profile={expected_profile!r} and list_id={str(expected_list_id)!r}"
+                    )
+                is_complete = True
+
+    metadata = {
+        "roster_completeness": roster_completeness,
+        "is_complete": is_complete,
+        "profile": declared_profile,
+        "list_id": declared_list_id,
+        "parse_mode": declared_parse_mode,
+    }
+    return handles, digest, metadata
+
+
 def load_roster_handles(path: Path | str) -> list[str]:
     """Load unique valid X handles from a structured JSON or Markdown roster file."""
     handles, _ = load_roster_handles_with_sha256(path)
@@ -676,17 +863,37 @@ def export_roster_json(
     profile: str,
     list_id: str | None = None,
     list_label: str = "",
+    complete_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Parse a Markdown roster and export a structured JSON snapshot atomically."""
     source_md = Path(source_md)
     target_json = Path(target_json)
-    handles = load_roster_handles(source_md)
+    if not source_md.exists() or not source_md.is_file():
+        raise ConfigError(f"Roster source file not found: {source_md}")
+    try:
+        raw_text = source_md.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"Unable to read roster source {source_md}: {exc}") from exc
+    handles, parse_mode = _parse_roster_handles_with_mode(raw_text, source_md.suffix, source_md)
+    if complete_snapshot:
+        if parse_mode != "markdown_table":
+            raise ConfigError(
+                f"Refusing --complete-snapshot for {source_md.name}: "
+                f"parse_mode={parse_mode!r} (only 'markdown_table' is eligible)"
+            )
+        if not profile or not PROFILE_NAME_RE.fullmatch(profile):
+            raise ConfigError(f"complete_snapshot requires valid profile name, got {profile!r}")
+        if not list_id or not LIST_ID_RE.fullmatch(str(list_id).strip()):
+            raise ConfigError(f"complete_snapshot requires valid numeric list_id, got {list_id!r}")
+    roster_completeness = "complete_snapshot" if complete_snapshot else "partial_seed"
     doc = {
         "schema_version": 1,
         "profile": profile,
-        "list_id": list_id,
+        "list_id": str(list_id).strip() if list_id is not None and str(list_id).strip() else None,
         "list_label": list_label,
         "source_file": source_md.name,
+        "parse_mode": parse_mode,
+        "roster_completeness": roster_completeness,
         "exported_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "count": len(handles),
         "handles": handles,
