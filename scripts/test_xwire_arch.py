@@ -2008,5 +2008,191 @@ class TestPostCutoverRound2ReviewFixes(unittest.TestCase):
             self.assertIn("prompt.sha256", t1)
 
 
+class TestPostCutoverRound3ReviewFixes(unittest.TestCase):
+    """Regression tests for pagination continuity and empty payloads."""
+
+    def test_mf1_unnumbered_slices_and_missing_intermediate_page_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Unnumbered slices in the same group must NOT collapse into a shared _default chain.
+            slice_morning = root / "slice_morning.json"
+            slice_morning.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "96001",
+                                "author_id": "10",
+                                "created_at": "2026-12-22T05:00:00Z",
+                                "text": "Morning slice tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "10", "username": "alice"}]},
+                        "meta": {"next_token": "tok_morning_more"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            slice_afternoon = root / "slice_afternoon.json"
+            slice_afternoon.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "96002",
+                                "author_id": "20",
+                                "created_at": "2026-12-22T06:00:00Z",
+                                "text": "Afternoon slice tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "20", "username": "bob"}]},
+                        "meta": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # 2) Missing intermediate page (s1_p1 + s1_p3, missing p2) must fail closed.
+            s1_p1 = root / "s1_p1.json"
+            s1_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "96003",
+                                "author_id": "30",
+                                "created_at": "2026-12-22T07:00:00Z",
+                                "text": "Page 1 tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "30", "username": "carol"}]},
+                        "meta": {"next_token": "tok_p2"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            s1_p3 = root / "s1_p3.json"
+            s1_p3.write_text(json.dumps({"data": [], "meta": {}}), encoding="utf-8")
+
+            # 3) Explicit cursor mismatch between p1.next_token and p2.pagination_token must fail closed.
+            c_p1 = root / "cur_p1.json"
+            c_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "96004",
+                                "author_id": "40",
+                                "created_at": "2026-12-22T08:00:00Z",
+                                "text": "Cursor p1 tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "40", "username": "dave"}]},
+                        "meta": {"next_token": "tok_expected_p2"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            c_p2 = root / "cur_p2.json"
+            c_p2.write_text(
+                json.dumps({"data": [], "pagination_token": "tok_wrong_p2", "meta": {}}),
+                encoding="utf-8",
+            )
+
+            out_dir = root / "out"
+            bundle = root / "bundle.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "ai",
+                    "--list-tag", "ai_list",
+                    "--list", str(slice_morning), str(slice_afternoon),
+                    "--site", f"g2={s1_p1}", f"g2={s1_p3}", f"g3={c_p1}", f"g3={c_p2}",
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--out", str(out_dir),
+                    "--export-bundle", str(bundle),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            bdoc = json.loads(bundle.read_text(encoding="utf-8"))
+            self.assertEqual(bdoc["run_status"], "partial")
+            self.assertEqual(set(bdoc["coverage"]["incomplete_groups"]), {"ai_list", "g2", "g3"})
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("slice_morning", summary["groups"]["ai_list"]["chains"])
+            self.assertIn("slice_afternoon", summary["groups"]["ai_list"]["chains"])
+            self.assertFalse(summary["groups"]["ai_list"]["chains"]["slice_morning"]["complete"])
+            self.assertTrue(summary["groups"]["ai_list"]["chains"]["slice_afternoon"]["complete"])
+            self.assertFalse(summary["groups"]["g2"]["chains"]["s1"]["sequence_ok"])
+            self.assertFalse(summary["groups"]["g3"]["chains"]["cur"]["sequence_ok"])
+
+    def test_mf2_malformed_payloads_mixed_data_errors_and_empty_override_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            empty_obj = root / "g_empty_obj.json"
+            empty_obj.write_text("{}", encoding="utf-8")
+            null_payload = root / "g_null.json"
+            null_payload.write_text("null", encoding="utf-8")
+            msg_payload = root / "g_msg.json"
+            msg_payload.write_text(json.dumps({"message": "truncated"}), encoding="utf-8")
+            mixed_payload = root / "g_mixed.json"
+            mixed_payload.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "96101",
+                                "author_id": "10",
+                                "created_at": "2026-12-22T09:00:00Z",
+                                "text": "Partial tweet preserved despite errors array",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "10", "username": "alice"}]},
+                        "errors": [{"detail": "Partial hydration failure"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out_dir = root / "out"
+            bundle = root / "bundle.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "crypto",
+                    "--list-tag", "bot_main",
+                    "--list", str(empty_obj),
+                    "--site",
+                    f"g_null={null_payload}",
+                    f"g_msg={msg_payload}",
+                    f"g_mixed={mixed_payload}",
+                    "--run-status", "empty",  # Must NOT mask detected gaps!
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--out", str(out_dir),
+                    "--export-bundle", str(bundle),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("WARNING: --run-status empty cannot mask detected coverage gaps", proc.stderr)
+            bdoc = json.loads(bundle.read_text(encoding="utf-8"))
+            self.assertEqual(bdoc["run_status"], "partial")
+            self.assertEqual(bdoc["coverage"]["status"], "partial")
+            self.assertEqual(
+                set(bdoc["coverage"]["incomplete_groups"]),
+                {"bot_main", "g_null", "g_msg", "g_mixed"},
+            )
+            # Partial valid tweet from mixed data+errors payload is still preserved!
+            self.assertEqual([t["id"] for t in bdoc["tweets"]], ["96101"])
+
+
 if __name__ == "__main__":
     unittest.main()

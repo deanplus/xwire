@@ -77,25 +77,38 @@ def _extract_tweets(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
-def _is_error_page(payload: Any) -> bool:
-    """Return True if a response payload is an error/failed page rather than a valid data/empty page."""
+def _classify_page_payload(payload: Any) -> tuple[bool, str | None]:
+    """Validate whether a response payload satisfies known X response contracts with no errors.
+
+    Returns (is_valid_complete_page, error_reason).
+    Partial valid tweets inside a mixed data+errors payload are still ingested by callers,
+    but the page itself cannot prove complete coverage (fails closed to partial).
+    """
+    if isinstance(payload, list):
+        if all(isinstance(x, dict) for x in payload):
+            return True, None
+        return False, "malformed_list_payload"
     if not isinstance(payload, dict):
-        return False
-    tweets = _extract_tweets(payload)
-    if tweets:
-        return False
+        return False, "non_object_payload"
     if payload.get("errors") or payload.get("error"):
-        return True
+        return False, "payload_contains_errors"
     status = payload.get("status")
     if isinstance(status, int) and status >= 400:
-        return True
-    if payload.get("title") and "data" not in payload and "tweets" not in payload and "meta" not in payload:
-        return True
-    return False
+        return False, f"http_status_{status}"
+    if isinstance(payload.get("data"), list) or isinstance(payload.get("tweets"), list):
+        return True, None
+    meta = payload.get("meta")
+    if isinstance(meta, dict) and meta.get("result_count") == 0:
+        return True, None
+    return False, "unknown_or_empty_payload_contract"
 
 
 def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
-    """Identify the pagination chain/slice and optional page index for a page file."""
+    """Identify the pagination chain/slice and 1-based page index for a page file.
+
+    Files without an explicit page number suffix use their own stem as a distinct chain
+    (page 1) so unrelated unnumbered slices never collapse into a shared _default chain.
+    """
     if isinstance(payload, dict):
         meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
         explicit_chain = (
@@ -117,7 +130,7 @@ def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
     if m2:
         prefix = m2.group(1).rstrip("_-")
         return (prefix or "_default"), int(m2.group(2))
-    return "_default", None
+    return stem, 1
 
 
 def _is_reply_or_pure_rt(tw: dict[str, Any]) -> bool:
@@ -281,7 +294,7 @@ def main(argv: list[str] | None = None) -> None:
         "--run-status",
         choices=("auto", "complete", "partial", "empty", "failed"),
         default="auto",
-        help="Bundle run_status override (default: auto; explicit complete cannot mask detected gaps)",
+        help="Bundle run_status override (default: auto; explicit complete/empty cannot mask detected gaps)",
     )
     parser.add_argument(
         "--incomplete-group",
@@ -343,14 +356,19 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(f"Input page not found: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
         st["pages"] += 1
-        has_next_token = bool(
-            isinstance(payload, dict)
-            and isinstance(payload.get("meta"), dict)
-            and payload["meta"].get("next_token")
-        )
+        meta = payload.get("meta") if isinstance(payload, dict) and isinstance(payload.get("meta"), dict) else {}
+        next_token_raw = meta.get("next_token")
+        next_token = next_token_raw.strip() if isinstance(next_token_raw, str) and next_token_raw.strip() else None
+        has_next_token = bool(next_token)
         if has_next_token:
             st["pages_with_next_token"] += 1
-        is_err_page = _is_error_page(payload)
+        req_token_raw = (
+            (payload.get("pagination_token") if isinstance(payload, dict) else None)
+            or meta.get("pagination_token")
+        )
+        pagination_token = req_token_raw.strip() if isinstance(req_token_raw, str) and req_token_raw.strip() else None
+        is_valid_page, payload_err = _classify_page_payload(payload)
+        is_err_page = not is_valid_page
         if is_err_page:
             st["error_pages"] += 1
         if tag != "by_ids":
@@ -360,7 +378,10 @@ def main(argv: list[str] | None = None) -> None:
                     "cli_index": cli_idx,
                     "page_num": page_num,
                     "has_next_token": has_next_token,
+                    "next_token": next_token,
+                    "pagination_token": pagination_token,
                     "is_error_page": is_err_page,
+                    "payload_error": payload_err,
                 }
             )
         users = _extract_users(payload)
@@ -422,15 +443,48 @@ def main(argv: list[str] | None = None) -> None:
         chains_map = group_chains.get(tag) or {}
         group_incomplete = False
         for chain_id, page_list in chains_map.items():
-            if all(p["page_num"] is not None for p in page_list):
+            all_numbered = all(p["page_num"] is not None for p in page_list)
+            if all_numbered:
                 ordered = sorted(page_list, key=lambda p: (int(p["page_num"]), p["cli_index"]))
             else:
                 ordered = sorted(page_list, key=lambda p: p["cli_index"])
             err_cnt = sum(1 for p in ordered if p["is_error_page"])
             last_page = ordered[-1]
             chain_has_more = bool(last_page["has_next_token"])
+
+            sequence_ok = False
+            gap_reasons: list[str] = []
+            if not ordered:
+                gap_reasons.append("empty_chain")
+            elif not all_numbered:
+                gap_reasons.append("missing_page_num")
+            else:
+                page_nums = [int(p["page_num"]) for p in ordered]
+                expected_nums = list(range(1, len(ordered) + 1))
+                if page_nums != expected_nums:
+                    gap_reasons.append(f"non_contiguous_pages:{page_nums}")
+                else:
+                    sequence_ok = True
+                    for prev_p, cur_p in zip(ordered, ordered[1:]):
+                        if not prev_p["has_next_token"]:
+                            sequence_ok = False
+                            gap_reasons.append(f"broken_next_token_before_p{cur_p['page_num']}")
+                        elif (
+                            prev_p.get("next_token")
+                            and cur_p.get("pagination_token")
+                            and prev_p["next_token"] != cur_p["pagination_token"]
+                        ):
+                            sequence_ok = False
+                            gap_reasons.append(f"cursor_mismatch_at_p{cur_p['page_num']}")
+
+            if err_cnt > 0:
+                gap_reasons.append(f"error_pages:{err_cnt}")
+            if chain_has_more:
+                gap_reasons.append("trailing_next_token")
+
             chain_complete = (
                 len(ordered) > 0
+                and sequence_ok
                 and err_cnt == 0
                 and not last_page["is_error_page"]
                 and not chain_has_more
@@ -439,7 +493,9 @@ def main(argv: list[str] | None = None) -> None:
                 "pages": len(ordered),
                 "has_more": chain_has_more,
                 "error_pages": err_cnt,
+                "sequence_ok": sequence_ok,
                 "complete": chain_complete,
+                "gap_reasons": gap_reasons,
             }
             if chain_has_more:
                 st["has_more"] = True
@@ -540,9 +596,9 @@ def main(argv: list[str] | None = None) -> None:
         has_partial_signal = bool(
             incomplete_groups or unrecoverable_gap or counts_reconciliation.get("hourly_diffs")
         )
-        if args.run_status == "complete" and has_partial_signal:
+        if args.run_status in ("complete", "empty") and has_partial_signal:
             print(
-                "WARNING: --run-status complete cannot mask detected coverage gaps; forcing run_status=partial",
+                f"WARNING: --run-status {args.run_status} cannot mask detected coverage gaps; forcing run_status=partial",
                 file=sys.stderr,
             )
             run_status = "partial"
