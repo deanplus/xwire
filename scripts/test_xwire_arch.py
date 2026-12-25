@@ -2329,6 +2329,31 @@ class TestPostCutoverRound4ReviewFixes(unittest.TestCase):
             self.assertEqual(s_ok["groups"]["ai_list"]["reply_rt_dropped"], 1)
             self.assertEqual(s_ok["groups"]["ai_list"]["out_of_window_dropped"], 1)
 
+            # Defensive hardening (Round 4 optional items):
+            # (a) Explicit meta.result_count: null fails closed
+            b_null_rc, _ = self._run_case(
+                root,
+                "c6_null_result_count",
+                valid_p1,
+                {"data": [], "meta": {"result_count": None}},
+            )
+            self.assertEqual(b_null_rc["run_status"], "partial")
+            self.assertIn("ai_list", b_null_rc["coverage"]["incomplete_groups"])
+
+            # (b) Mismatched top-level and meta pagination_token fails closed
+            b_ptok_mismatch, _ = self._run_case(
+                root,
+                "c7_ptok_mismatch",
+                valid_p1,
+                {
+                    "data": [],
+                    "pagination_token": "tok_p2",
+                    "meta": {"result_count": 0, "pagination_token": "tok_other"},
+                },
+            )
+            self.assertEqual(b_ptok_mismatch["run_status"], "partial")
+            self.assertIn("ai_list", b_ptok_mismatch["coverage"]["incomplete_groups"])
+
 
 if __name__ == "__main__":
     unittest.main()

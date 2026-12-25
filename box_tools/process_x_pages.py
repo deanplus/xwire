@@ -134,14 +134,18 @@ def _classify_page_payload(payload: Any, *, require_created_at: bool = True) -> 
         _, tok_err = _parse_optional_token(meta_dict.get("next_token"), "next_token")
         if tok_err:
             return False, tok_err
+    ptok_val = None
     if "pagination_token" in payload:
-        _, ptok_err = _parse_optional_token(payload.get("pagination_token"), "pagination_token")
+        ptok_val, ptok_err = _parse_optional_token(payload.get("pagination_token"), "pagination_token")
         if ptok_err:
             return False, ptok_err
+    mptok_val = None
     if "pagination_token" in meta_dict:
-        _, mptok_err = _parse_optional_token(meta_dict.get("pagination_token"), "pagination_token")
+        mptok_val, mptok_err = _parse_optional_token(meta_dict.get("pagination_token"), "pagination_token")
         if mptok_err:
             return False, mptok_err
+    if ptok_val and mptok_val and ptok_val != mptok_val:
+        return False, "pagination_token_mismatch"
 
     raw_records_opt: list[Any] | None = None
     if "data" in payload:
@@ -164,7 +168,7 @@ def _classify_page_payload(payload: Any, *, require_created_at: bool = True) -> 
     if raw_records_opt is None:
         return False, "unknown_or_empty_payload_contract"
 
-    if "result_count" in meta_dict and meta_dict.get("result_count") is not None:
+    if "result_count" in meta_dict:
         rc = meta_dict.get("result_count")
         if not isinstance(rc, int) or isinstance(rc, bool) or rc < 0:
             return False, "invalid_result_count"
