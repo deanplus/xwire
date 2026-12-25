@@ -68,11 +68,25 @@ def atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+_USER_HOME_PREFIX_RE = re.compile(r"^/(?:Users|home)/[^/]+(?=/|$)")
+
+
+def _display_host_path(raw: str) -> str:
+    """Normalize Mac/Linux host paths to ~/... deterministically across shells and sandboxes."""
+    s = str(raw).strip()
+    if not s or s.startswith("~"):
+        return s
+    home = str(Path.home()).rstrip("/")
+    if home and (s == home or s.startswith(home + "/")):
+        return "~" + s[len(home):]
+    m = _USER_HOME_PREFIX_RE.match(s)
+    if m:
+        return "~" + s[m.end():]
+    return s
+
+
 def _display_wiki_root(raw: str) -> str:
-    home = str(Path.home())
-    if raw.startswith(home):
-        return "~" + raw[len(home):]
-    return raw
+    return _display_host_path(raw)
 
 
 def _format_bullets(items: list[str]) -> str:
@@ -308,18 +322,27 @@ def render_profile(
     max_chars_hint = f"全文不超过 {max_chars} 汉字；平淡日缩短篇幅，禁止凑数。" if max_chars else "平淡日缩短篇幅，禁止凑数。"
 
     box_prompt_filename = str(box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md")
-    xwire_repo_display = _display_wiki_root(str(proj))
+    xwire_repo_display = _display_host_path(str(proj))
+    grok_pack_dir_display = _display_host_path(str(validated_profile["paths"]["grok_pack_dir"])).rstrip("/")
 
     core_runbook_text = runbook_bytes.decode("utf-8")
     core_runbook_text = (
         core_runbook_text.replace("{{profile}}", profile_name)
         .replace("{{reports_subdir}}", paths["reports_subdir"])
         .replace("{{grok_pack_subdir}}", paths["grok_pack_subdir"])
+        .replace("{{grok_pack_dir_display}}", grok_pack_dir_display)
         .replace("{{manifest_box_target_path}}", manifest_box_target_path)
         .replace("{{hourly_reconciliation_b3_note}}", hourly_reconciliation_b3_note)
         .replace("{{list_tag_prefix}}", si["list_tag_prefix"])
         .replace("{{xwire_repo_display}}", xwire_repo_display)
         .replace("{{box_prompt_filename}}", box_prompt_filename)
+    )
+
+    schedule_prompt_rendered = (
+        str(ed.get("schedule_prompt") or "")
+        .strip()
+        .replace("{{grok_pack_dir_display}}", grok_pack_dir_display)
+        .replace("{{xwire_repo_display}}", xwire_repo_display)
     )
 
     replacements = {
@@ -330,12 +353,13 @@ def render_profile(
         "{{manifest_box_target_path}}": manifest_box_target_path,
         "{{hourly_reconciliation_b3_note}}": hourly_reconciliation_b3_note,
         "{{xwire_repo_display}}": xwire_repo_display,
+        "{{grok_pack_dir_display}}": grok_pack_dir_display,
         "{{timestamp_line}}": timestamp_line,
         "{{title}}": sanitized_ctx["title"],
         "{{schedule_hint}}": sanitized_ctx["schedule_hint"] or "按定时任务触发",
         "{{box_workdir}}": box_workdir,
         "{{box_prompt_filename}}": box_prompt_filename,
-        "{{schedule_prompt}}": str(ed.get("schedule_prompt") or "").strip(),
+        "{{schedule_prompt}}": schedule_prompt_rendered,
         "{{audience}}": str(ed.get("audience") or "").strip(),
         "{{max_chars_hint}}": max_chars_hint,
         "{{focus_topics_md}}": _format_bullets(list(ed.get("focus_topics") or [])),

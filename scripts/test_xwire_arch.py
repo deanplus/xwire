@@ -1756,14 +1756,257 @@ class TestGrokPreflightFixes(unittest.TestCase):
             raw["profile"] = "demo_path"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             raw["paths"]["grok_pack_subdir"] = "grok-packs/demo_path"
+            raw["grok_box"]["editorial"]["schedule_prompt"] = "Sync pack to {{grok_pack_dir_display}}/"
             p_yml = root / "profiles" / "demo_path.yaml"
             p_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
-            loaded = xwire_config.load_profile(profile_file=p_yml, project_root=root)
+            loaded = xwire_config.load_profile(
+                profile_file=p_yml,
+                project_root=root,
+                data_root_arg=root / "custom_data",
+            )
             res = render_prompt.render_profile(loaded, project_root=root, out_dir=root / "build")
             rendered = Path(res["prompt_path"]).read_text(encoding="utf-8")
-            self.assertIn("/data/grok-packs/demo_path/YYYY-MM-DD.json", rendered)
+            expected_pack_dir = render_prompt._display_host_path((root / "custom_data" / "grok-packs" / "demo_path").resolve())
+            self.assertIn(f"{expected_pack_dir}/YYYY-MM-DD.json", rendered)
+            self.assertIn(f"Sync pack to {expected_pack_dir}/", rendered)
             self.assertIn("禁止通过查找昨日文件是否存在来猜测目录", rendered)
             self.assertIn("所有 `OR` 子句必须用圆括号包裹", rendered)
+
+
+class TestPostCutoverRound2ReviewFixes(unittest.TestCase):
+    """Regression tests for post-cutover validation."""
+
+    def test_mf1_multi_slice_error_page_and_forced_partial_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # List has two slices: s1 stops with next_token (no p2); s2 finishes cleanly on p2.
+            s1_p1 = root / "list_s1_p1.json"
+            s1_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "94001",
+                                "author_id": "10",
+                                "created_at": "2026-12-22T05:00:00Z",
+                                "text": "Slice 1 tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "10", "username": "alice"}]},
+                        "meta": {"next_token": "tok_s1_next"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            s2_p1 = root / "list_s2_p1.json"
+            s2_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "94002",
+                                "author_id": "20",
+                                "created_at": "2026-12-22T06:00:00Z",
+                                "text": "Slice 2 tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "20", "username": "bob"}]},
+                        "meta": {"next_token": "tok_s2_p2"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            s2_p2 = root / "list_s2_p2.json"
+            s2_p2.write_text(json.dumps({"data": [], "meta": {}}), encoding="utf-8")
+
+            # Site g2 has p1 with next_token followed by an error-only p2 (NOT a valid terminal empty page).
+            g2_p1 = root / "site_g2_p1.json"
+            g2_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "94003",
+                                "author_id": "30",
+                                "created_at": "2026-12-22T07:00:00Z",
+                                "text": "Site g2 tweet",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "30", "username": "carol"}]},
+                        "meta": {"next_token": "tok_g2_p2"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            g2_p2 = root / "site_g2_p2.json"
+            g2_p2.write_text(
+                json.dumps({"errors": [{"detail": "Too Many Requests", "title": "Rate Limit"}]}),
+                encoding="utf-8",
+            )
+
+            out_dir = root / "out"
+            bundle = root / "bundle.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "ai",
+                    "--list-tag", "ai_list",
+                    "--list", str(s1_p1), str(s2_p1), str(s2_p2),
+                    "--site", f"g2={g2_p1}", f"g2={g2_p2}",
+                    "--run-status", "complete",  # Must be forced to partial!
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--out", str(out_dir),
+                    "--export-bundle", str(bundle),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("WARNING", proc.stderr)
+            bdoc = json.loads(bundle.read_text(encoding="utf-8"))
+            self.assertEqual(bdoc["run_status"], "partial")
+            self.assertEqual(bdoc["coverage"]["status"], "partial")
+            self.assertIn("ai_list", bdoc["coverage"]["incomplete_groups"])
+            self.assertIn("g2", bdoc["coverage"]["incomplete_groups"])
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(summary["groups"]["ai_list"]["has_more"])
+            self.assertEqual(summary["groups"]["g2"]["error_pages"], 1)
+            self.assertFalse(summary["groups"]["g2"]["chains"]["site_g2"]["complete"])
+
+    def test_mf2_byids_enrichment_missing_created_at_note_tweet_and_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_p1 = root / "list_p1.json"
+            list_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "95001",
+                                "author_id": "10",
+                                "created_at": "2026-12-22T05:00:00Z",
+                                "text": "Preview text with long suffix padding that is longer than note_tweet...",
+                                "public_metrics": {"like_count": 5},
+                            }
+                        ],
+                        "meta": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            byids_p = root / "byids.json"
+            byids_p.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            # Known ID: omits created_at, provides shorter note_tweet.text, backfills user & metrics
+                            {
+                                "id": "95001",
+                                "author_id": "10",
+                                "text": "Preview...",
+                                "note_tweet": {"text": "Canonical note_tweet body"},
+                                "conversation_id": "95001",
+                                "public_metrics": {"like_count": 50, "bookmark_count": 12},
+                                "referenced_tweets": [{"type": "quoted", "id": "88888"}],
+                                "entities": {"urls": [{"expanded_url": "https://example.com/post"}]},
+                            },
+                            # Brand-new ID without created_at -> must be dropped
+                            {
+                                "id": "95002",
+                                "author_id": "20",
+                                "text": "New by_ids tweet missing created_at",
+                            },
+                        ],
+                        "includes": {
+                            "users": [
+                                {"id": "10", "username": "alice_verified", "name": "Alice Verified"},
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = root / "out"
+            bundle = root / "bundle.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "crypto",
+                    "--list-tag", "bot_main",
+                    "--list", str(list_p1),
+                    "--byids", str(byids_p),
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--out", str(out_dir),
+                    "--export-bundle", str(bundle),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            bdoc = json.loads(bundle.read_text(encoding="utf-8"))
+            by_tid = {t["id"]: t for t in bdoc["tweets"]}
+            self.assertEqual(set(by_tid.keys()), {"95001"})
+            t1 = by_tid["95001"]
+            self.assertEqual(t1["created_at_utc"], "2026-12-22T05:00:00Z")
+            self.assertEqual(t1["text"], "Canonical note_tweet body")
+            self.assertEqual(t1["username"], "alice_verified")
+            self.assertEqual(t1["name"], "Alice Verified")
+            self.assertEqual(t1["conversation_id"], "95001")
+            self.assertEqual(t1["public_metrics"]["like_count"], 5)
+            self.assertEqual(t1["public_metrics"]["bookmark_count"], 12)
+            self.assertEqual(t1["referenced_tweets"], [{"type": "quoted", "id": "88888"}])
+            self.assertEqual(t1["urls"], ["https://example.com/post"])
+            self.assertIn("by_ids", t1["sources"])
+
+    def test_mf3_cross_home_determinism_and_opt2_b3_prompt_hash_check(self) -> None:
+        self.assertEqual(
+            render_prompt._display_host_path(Path("/Users/alice/work/example/grok-packs/ai")),
+            "~/work/example/grok-packs/ai",
+        )
+        self.assertEqual(
+            render_prompt._display_host_path(Path("/home/box/data/grok-packs/crypto")),
+            "~/data/grok-packs/crypto",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "rosters").mkdir()
+            (root / "profiles").mkdir()
+            (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw["profile"] = "demo_home"
+            raw["paths"]["roster_file"] = "rosters/demo.json"
+            p_yml = root / "profiles" / "demo_home.yaml"
+            p_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+
+            fake_data_root = Path("/Users/fakeuser/custom_xwire_data")
+            loaded = xwire_config.load_profile(
+                profile_file=p_yml,
+                project_root=root,
+                data_root_arg=fake_data_root,
+            )
+            with mock.patch.dict(os.environ, {"HOME": "/tmp/sandbox_home_a"}):
+                r1 = render_prompt.render_profile(loaded, project_root=root, out_dir=root / "b1")
+            with mock.patch.dict(os.environ, {"HOME": "/Users/fakeuser"}):
+                r2 = render_prompt.render_profile(loaded, project_root=root, out_dir=root / "b2")
+            t1 = Path(r1["prompt_path"]).read_text(encoding="utf-8")
+            t2 = Path(r2["prompt_path"]).read_text(encoding="utf-8")
+            self.assertEqual(t1, t2)
+            self.assertNotIn("/Users/fakeuser/", t1)
+            self.assertIn("~/custom_xwire_data/grok-packs/example_ai/YYYY-MM-DD.json", t1)
+            # Opt 2: B3 manifest-match branch verifies Box prompt body SHA-256
+            self.assertIn("prompt.box_target_path", t1)
+            self.assertIn("prompt.sha256", t1)
+
 
 if __name__ == "__main__":
     unittest.main()

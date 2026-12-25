@@ -14,11 +14,14 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from typing import Any
 
 TZ_BJ = dt.timezone(dt.timedelta(hours=8))
+_PAGE_SUFFIX_EXPLICIT_RE = re.compile(r"^(.*?)[_-]?(?:p|page)(\d+)$", re.IGNORECASE)
+_PAGE_SUFFIX_NUMERIC_RE = re.compile(r"^(.+?)[_-](\d+)$")
 
 
 def parse_iso_utc(raw: str) -> dt.datetime:
@@ -74,6 +77,49 @@ def _extract_tweets(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _is_error_page(payload: Any) -> bool:
+    """Return True if a response payload is an error/failed page rather than a valid data/empty page."""
+    if not isinstance(payload, dict):
+        return False
+    tweets = _extract_tweets(payload)
+    if tweets:
+        return False
+    if payload.get("errors") or payload.get("error"):
+        return True
+    status = payload.get("status")
+    if isinstance(status, int) and status >= 400:
+        return True
+    if payload.get("title") and "data" not in payload and "tweets" not in payload and "meta" not in payload:
+        return True
+    return False
+
+
+def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
+    """Identify the pagination chain/slice and optional page index for a page file."""
+    if isinstance(payload, dict):
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        explicit_chain = (
+            payload.get("slice_id")
+            or payload.get("chain_id")
+            or meta.get("slice_id")
+            or meta.get("chain_id")
+        )
+        explicit_page = payload.get("page_num") if isinstance(payload.get("page_num"), int) else meta.get("page_num")
+        if isinstance(explicit_chain, str) and explicit_chain.strip():
+            return explicit_chain.strip(), explicit_page if isinstance(explicit_page, int) else None
+
+    stem = path.stem
+    m = _PAGE_SUFFIX_EXPLICIT_RE.match(stem)
+    if m:
+        prefix = m.group(1).rstrip("_-")
+        return (prefix or "_default"), int(m.group(2))
+    m2 = _PAGE_SUFFIX_NUMERIC_RE.match(stem)
+    if m2:
+        prefix = m2.group(1).rstrip("_-")
+        return (prefix or "_default"), int(m2.group(2))
+    return "_default", None
+
+
 def _is_reply_or_pure_rt(tw: dict[str, Any]) -> bool:
     refs = tw.get("referenced_tweets") or []
     if isinstance(refs, list):
@@ -86,27 +132,40 @@ def _is_reply_or_pure_rt(tw: dict[str, Any]) -> bool:
     return False
 
 
-def _normalize_tweet(tw: dict[str, Any], users: dict[str, dict[str, str]], tag: str) -> dict[str, Any] | None:
+def _normalize_tweet(
+    tw: dict[str, Any],
+    users: dict[str, dict[str, str]],
+    tag: str,
+    *,
+    allow_missing_created_at: bool = False,
+) -> tuple[dict[str, Any], bool] | None:
     tid = str(tw.get("id") or "").strip()
     if not tid or not tid.isdigit():
         return None
     created_raw = str(tw.get("created_at") or tw.get("created_at_utc") or "").strip()
-    if not created_raw:
+    created_utc = ""
+    created_bj = ""
+    if created_raw:
+        try:
+            created_dt = parse_iso_utc(created_raw)
+        except ValueError:
+            if not allow_missing_created_at:
+                return None
+        else:
+            created_utc = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            created_bj = created_dt.astimezone(TZ_BJ).strftime("%Y-%m-%d %H:%M:%S")
+    elif not allow_missing_created_at:
         return None
-    try:
-        created_dt = parse_iso_utc(created_raw)
-    except ValueError:
-        return None
-    created_utc = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    created_bj = created_dt.astimezone(TZ_BJ).strftime("%Y-%m-%d %H:%M:%S")
 
     aid = str(tw.get("author_id") or "")
     uinfo = users.get(aid, {})
-    username = str(tw.get("username") or uinfo.get("username") or "").lstrip("@")
-    name = str(tw.get("name") or uinfo.get("name") or "")
+    author_obj = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+    username = str(tw.get("username") or author_obj.get("username") or uinfo.get("username") or "").lstrip("@")
+    name = str(tw.get("name") or author_obj.get("name") or uinfo.get("name") or "")
 
     note = tw.get("note_tweet")
-    text = str(note["text"]) if isinstance(note, dict) and note.get("text") else str(tw.get("text") or "")
+    has_note_tweet = isinstance(note, dict) and bool(note.get("text"))
+    text = str(note["text"]) if has_note_tweet else str(tw.get("text") or "")
 
     urls: list[str] = []
     for container in (tw, note if isinstance(note, dict) else {}):
@@ -119,26 +178,70 @@ def _normalize_tweet(tw: dict[str, Any], users: dict[str, dict[str, str]], tag: 
         urls.extend(str(u) for u in tw["urls"] if isinstance(u, str))
     urls = list(dict.fromkeys(urls))
 
-    pm = tw.get("public_metrics") if isinstance(tw.get("public_metrics"), dict) else {}
-    refs = tw.get("referenced_tweets") if isinstance(tw.get("referenced_tweets"), list) else []
+    pm = dict(tw["public_metrics"]) if isinstance(tw.get("public_metrics"), dict) else {}
+    refs = list(tw["referenced_tweets"]) if isinstance(tw.get("referenced_tweets"), list) else []
     conv_id = str(tw.get("conversation_id") or "")
     url = f"https://x.com/{username}/status/{tid}" if username else f"https://x.com/i/web/status/{tid}"
 
-    return {
-        "id": tid,
-        "author_id": aid,
-        "username": username,
-        "name": name,
-        "created_at_utc": created_utc,
-        "created_at_bj": created_bj,
-        "text": text,
-        "public_metrics": pm,
-        "conversation_id": conv_id,
-        "referenced_tweets": refs,
-        "urls": urls,
-        "url": url,
-        "sources": [tag],
-    }
+    return (
+        {
+            "id": tid,
+            "author_id": aid,
+            "username": username,
+            "name": name,
+            "created_at_utc": created_utc,
+            "created_at_bj": created_bj,
+            "text": text,
+            "public_metrics": pm,
+            "conversation_id": conv_id,
+            "referenced_tweets": refs,
+            "urls": urls,
+            "url": url,
+            "sources": [tag],
+        },
+        has_note_tweet,
+    )
+
+
+def _merge_tweet_into(
+    cur: dict[str, Any],
+    inc: dict[str, Any],
+    tag: str,
+    inc_has_note: bool,
+    has_note_tweet_ids: set[str],
+) -> None:
+    """Enrich an existing tweet without clobbering already-verified timestamp or valid metadata."""
+    tid = cur["id"]
+    if tag not in cur["sources"]:
+        cur["sources"].append(tag)
+
+    # Prefer explicit full note_tweet.text over non-note_tweet preview even when shorter
+    if inc_has_note:
+        if tid not in has_note_tweet_ids or len(inc["text"]) > len(cur["text"]):
+            cur["text"] = inc["text"]
+            has_note_tweet_ids.add(tid)
+    elif tid not in has_note_tweet_ids and len(inc["text"]) > len(cur["text"]):
+        cur["text"] = inc["text"]
+
+    if not cur.get("author_id") and inc.get("author_id"):
+        cur["author_id"] = inc["author_id"]
+    if not cur.get("username") and inc.get("username"):
+        cur["username"] = inc["username"]
+        cur["url"] = inc["url"]
+    if not cur.get("name") and inc.get("name"):
+        cur["name"] = inc["name"]
+    if not cur.get("conversation_id") and inc.get("conversation_id"):
+        cur["conversation_id"] = inc["conversation_id"]
+    if isinstance(inc.get("public_metrics"), dict):
+        cur_pm = cur.setdefault("public_metrics", {})
+        for k, v in inc["public_metrics"].items():
+            if v is not None and (k not in cur_pm or cur_pm[k] is None):
+                cur_pm[k] = v
+    if not cur.get("referenced_tweets") and inc.get("referenced_tweets"):
+        cur["referenced_tweets"] = list(inc["referenced_tweets"])
+    for u in inc.get("urls") or []:
+        if u not in cur["urls"]:
+            cur["urls"].append(u)
 
 
 def _flatten(nested: list[list[str]] | None) -> list[str]:
@@ -178,7 +281,7 @@ def main(argv: list[str] | None = None) -> None:
         "--run-status",
         choices=("auto", "complete", "partial", "empty", "failed"),
         default="auto",
-        help="Bundle run_status override (default: auto)",
+        help="Bundle run_status override (default: auto; explicit complete cannot mask detected gaps)",
     )
     parser.add_argument(
         "--incomplete-group",
@@ -216,17 +319,21 @@ def main(argv: list[str] | None = None) -> None:
         sources.append(("by_ids", Path(p), False))
 
     by_id: dict[str, dict[str, Any]] = {}
+    has_note_tweet_ids: set[str] = set()
     group_stats: dict[str, dict[str, Any]] = {}
+    group_chains: dict[str, dict[str, list[dict[str, Any]]]] = {}
     list_hourly: Counter[str] = Counter()
 
-    for tag, path, enforce_filter in sources:
+    for cli_idx, (tag, path, enforce_filter) in enumerate(sources):
         st = group_stats.setdefault(
             tag,
             {
                 "tag": tag,
                 "pages": 0,
                 "pages_with_next_token": 0,
+                "error_pages": 0,
                 "has_more": False,
+                "chains": {},
                 "raw_count": 0,
                 "out_of_window_dropped": 0,
                 "reply_rt_dropped": 0,
@@ -236,51 +343,109 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(f"Input page not found: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
         st["pages"] += 1
-        if isinstance(payload, dict) and isinstance(payload.get("meta"), dict) and payload["meta"].get("next_token"):
+        has_next_token = bool(
+            isinstance(payload, dict)
+            and isinstance(payload.get("meta"), dict)
+            and payload["meta"].get("next_token")
+        )
+        if has_next_token:
             st["pages_with_next_token"] += 1
+        is_err_page = _is_error_page(payload)
+        if is_err_page:
+            st["error_pages"] += 1
+        if tag != "by_ids":
+            chain_id, page_num = _infer_chain_and_page(payload, path)
+            group_chains.setdefault(tag, {}).setdefault(chain_id, []).append(
+                {
+                    "cli_index": cli_idx,
+                    "page_num": page_num,
+                    "has_next_token": has_next_token,
+                    "is_error_page": is_err_page,
+                }
+            )
         users = _extract_users(payload)
         for raw_tw in _extract_tweets(payload):
             if enforce_filter and _is_reply_or_pure_rt(raw_tw):
                 st["reply_rt_dropped"] += 1
                 continue
-            norm = _normalize_tweet(raw_tw, users, tag)
-            if norm is None:
+
+            if tag == "by_ids":
+                raw_tid = str(raw_tw.get("id") or "").strip()
+                if raw_tid.isdigit() and raw_tid in by_id:
+                    res = _normalize_tweet(raw_tw, users, tag, allow_missing_created_at=True)
+                    if res is None:
+                        continue
+                    norm, inc_has_note = res
+                    st["raw_count"] += 1
+                    _merge_tweet_into(by_id[raw_tid], norm, tag, inc_has_note, has_note_tweet_ids)
+                    continue
+                res = _normalize_tweet(raw_tw, users, tag, allow_missing_created_at=False)
+                if res is None:
+                    continue
+                norm, inc_has_note = res
+                ts = parse_iso_utc(norm["created_at_utc"])
+                in_win = start_dt <= ts < end_dt
+                if not in_win and not args.include_out_of_window_byids:
+                    st["out_of_window_dropped"] += 1
+                    continue
+                st["raw_count"] += 1
+                by_id[norm["id"]] = norm
+                if inc_has_note:
+                    has_note_tweet_ids.add(norm["id"])
                 continue
+
+            res = _normalize_tweet(raw_tw, users, tag, allow_missing_created_at=False)
+            if res is None:
+                continue
+            norm, inc_has_note = res
             ts = parse_iso_utc(norm["created_at_utc"])
             in_win = start_dt <= ts < end_dt
-            tid = norm["id"]
-            if tag == "by_ids":
-                if tid not in by_id and not in_win and not args.include_out_of_window_byids:
-                    st["out_of_window_dropped"] += 1
-                    continue
-                st["raw_count"] += 1
-            else:
-                if enforce_filter and not in_win:
-                    st["out_of_window_dropped"] += 1
-                    continue
-                st["raw_count"] += 1
-                if tag == list_tag:
-                    list_hourly[ts.strftime("%Y-%m-%dT%H:00:00Z")] += 1
+            if enforce_filter and not in_win:
+                st["out_of_window_dropped"] += 1
+                continue
+            st["raw_count"] += 1
+            if tag == list_tag:
+                list_hourly[ts.strftime("%Y-%m-%dT%H:00:00Z")] += 1
 
+            tid = norm["id"]
             if tid not in by_id:
                 by_id[tid] = norm
+                if inc_has_note:
+                    has_note_tweet_ids.add(tid)
             else:
-                cur = by_id[tid]
-                if tag not in cur["sources"]:
-                    cur["sources"].append(tag)
-                if len(norm["text"]) > len(cur["text"]):
-                    cur["text"] = norm["text"]
-                if not cur["username"] and norm["username"]:
-                    cur["username"] = norm["username"]
-                    cur["url"] = norm["url"]
-                for u in norm["urls"]:
-                    if u not in cur["urls"]:
-                        cur["urls"].append(u)
+                _merge_tweet_into(by_id[tid], norm, tag, inc_has_note, has_note_tweet_ids)
 
     auto_incomplete_groups: list[str] = []
     for tag, st in group_stats.items():
-        if tag != list_tag and tag != "by_ids" and st["pages"] > 0 and st["pages_with_next_token"] == st["pages"]:
-            st["has_more"] = True
+        if tag == "by_ids":
+            continue
+        chains_map = group_chains.get(tag) or {}
+        group_incomplete = False
+        for chain_id, page_list in chains_map.items():
+            if all(p["page_num"] is not None for p in page_list):
+                ordered = sorted(page_list, key=lambda p: (int(p["page_num"]), p["cli_index"]))
+            else:
+                ordered = sorted(page_list, key=lambda p: p["cli_index"])
+            err_cnt = sum(1 for p in ordered if p["is_error_page"])
+            last_page = ordered[-1]
+            chain_has_more = bool(last_page["has_next_token"])
+            chain_complete = (
+                len(ordered) > 0
+                and err_cnt == 0
+                and not last_page["is_error_page"]
+                and not chain_has_more
+            )
+            st["chains"][chain_id] = {
+                "pages": len(ordered),
+                "has_more": chain_has_more,
+                "error_pages": err_cnt,
+                "complete": chain_complete,
+            }
+            if chain_has_more:
+                st["has_more"] = True
+            if not chain_complete:
+                group_incomplete = True
+        if group_incomplete:
             auto_incomplete_groups.append(tag)
 
     merged = sorted(by_id.values(), key=lambda x: (x["created_at_utc"], x["id"]), reverse=True)
@@ -375,7 +540,13 @@ def main(argv: list[str] | None = None) -> None:
         has_partial_signal = bool(
             incomplete_groups or unrecoverable_gap or counts_reconciliation.get("hourly_diffs")
         )
-        if args.run_status != "auto":
+        if args.run_status == "complete" and has_partial_signal:
+            print(
+                "WARNING: --run-status complete cannot mask detected coverage gaps; forcing run_status=partial",
+                file=sys.stderr,
+            )
+            run_status = "partial"
+        elif args.run_status != "auto":
             run_status = args.run_status
         elif has_partial_signal:
             run_status = "partial"
