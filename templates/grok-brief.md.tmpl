@@ -55,7 +55,7 @@
 - **Box 预检清单路径**：`{{manifest_box_target_path}}`
 - **Mac 同步参数**：`machineId = {{mac_machine_id}}`，Wiki 根 `{{wiki_root_display}}`
 - **日报归档目标**：`{{reports_subdir}}/YYYY-MM-DD.md`（备用 Drive 日报目录：`{{drive_backup_report_dir}}`）
-- **推文包同步目标**：本地 `xwire` 数据目录 `{{grok_pack_subdir}}/YYYY-MM-DD.json`（保留 7 天，不走 Drive 镜像；迁移期旧目录 `{{legacy_grok_pack_subdir}}` 仅作只读对照，严禁新写入）
+- **推文包同步目标**：`{{xwire_repo_display}}/data/{{grok_pack_subdir}}/YYYY-MM-DD.json`（直接按本规则路径写入，禁止通过查找昨日文件是否存在来猜测目录；保留 7 天，不走 Drive 镜像；迁移期旧目录 `{{legacy_grok_pack_subdir}}` 仅作只读对照，严禁新写入）
 - **聊天交付对象**：{{chat_target}}
 
 ### 运行时依赖脚本（Pre-Flight 清单）

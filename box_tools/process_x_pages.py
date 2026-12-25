@@ -189,6 +189,11 @@ def main(argv: list[str] | None = None) -> None:
         help="Group tag(s) whose pagination/collection was incomplete",
     )
     parser.add_argument("--unrecoverable-gap", default=None, help="Optional description of an unrecoverable gap")
+    parser.add_argument(
+        "--include-out-of-window-byids",
+        action="store_true",
+        help="Include brand-new tweets from --byids even when created_at is outside [start, end)",
+    )
     args = parser.parse_args(argv)
 
     start_dt = parse_iso_utc(args.start)
@@ -217,12 +222,22 @@ def main(argv: list[str] | None = None) -> None:
     for tag, path, enforce_filter in sources:
         st = group_stats.setdefault(
             tag,
-            {"tag": tag, "pages": 0, "raw_count": 0, "out_of_window_dropped": 0, "reply_rt_dropped": 0},
+            {
+                "tag": tag,
+                "pages": 0,
+                "pages_with_next_token": 0,
+                "has_more": False,
+                "raw_count": 0,
+                "out_of_window_dropped": 0,
+                "reply_rt_dropped": 0,
+            },
         )
         if not path.exists():
             sys.exit(f"Input page not found: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
         st["pages"] += 1
+        if isinstance(payload, dict) and isinstance(payload.get("meta"), dict) and payload["meta"].get("next_token"):
+            st["pages_with_next_token"] += 1
         users = _extract_users(payload)
         for raw_tw in _extract_tweets(payload):
             if enforce_filter and _is_reply_or_pure_rt(raw_tw):
@@ -233,14 +248,20 @@ def main(argv: list[str] | None = None) -> None:
                 continue
             ts = parse_iso_utc(norm["created_at_utc"])
             in_win = start_dt <= ts < end_dt
-            if enforce_filter and not in_win:
-                st["out_of_window_dropped"] += 1
-                continue
-            st["raw_count"] += 1
-            if tag == list_tag:
-                list_hourly[ts.strftime("%Y-%m-%dT%H:00:00Z")] += 1
-
             tid = norm["id"]
+            if tag == "by_ids":
+                if tid not in by_id and not in_win and not args.include_out_of_window_byids:
+                    st["out_of_window_dropped"] += 1
+                    continue
+                st["raw_count"] += 1
+            else:
+                if enforce_filter and not in_win:
+                    st["out_of_window_dropped"] += 1
+                    continue
+                st["raw_count"] += 1
+                if tag == list_tag:
+                    list_hourly[ts.strftime("%Y-%m-%dT%H:00:00Z")] += 1
+
             if tid not in by_id:
                 by_id[tid] = norm
             else:
@@ -255,6 +276,12 @@ def main(argv: list[str] | None = None) -> None:
                 for u in norm["urls"]:
                     if u not in cur["urls"]:
                         cur["urls"].append(u)
+
+    auto_incomplete_groups: list[str] = []
+    for tag, st in group_stats.items():
+        if tag != list_tag and tag != "by_ids" and st["pages"] > 0 and st["pages_with_next_token"] == st["pages"]:
+            st["has_more"] = True
+            auto_incomplete_groups.append(tag)
 
     merged = sorted(by_id.values(), key=lambda x: (x["created_at_utc"], x["id"]), reverse=True)
 
@@ -307,7 +334,7 @@ def main(argv: list[str] | None = None) -> None:
     lines = [
         f"# X Digest ({args.profile})",
         f"- Window: {start_dt.astimezone(TZ_BJ).isoformat()} -> {end_dt.astimezone(TZ_BJ).isoformat()}",
-        f"- Merged unique tweets: {len(merged)}",
+        f"- Merged unique tweets (all groups incl. by_ids): {len(merged)}",
         f"- Groups: {', '.join(sorted(group_stats.keys()))}",
         "",
     ]
@@ -334,7 +361,12 @@ def main(argv: list[str] | None = None) -> None:
             if args.prev_cutoff
             else None
         )
-        incomplete_groups = list(dict.fromkeys(g.strip() for g in _flatten(args.incomplete_groups) if g.strip()))
+        incomplete_groups = list(
+            dict.fromkeys(
+                [g.strip() for g in _flatten(args.incomplete_groups) if g.strip()]
+                + auto_incomplete_groups
+            )
+        )
         unrecoverable_gap = (
             args.unrecoverable_gap.strip()
             if isinstance(args.unrecoverable_gap, str) and args.unrecoverable_gap.strip()

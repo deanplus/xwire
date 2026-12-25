@@ -1578,5 +1578,192 @@ class TestGrokPreflightFixes(unittest.TestCase):
             self.assertEqual(out["unique_status_ids"], 2)
 
 
+    def test_process_x_pages_auto_partial_next_token_and_byids_window_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            list_p1 = root / "list_p1.json"
+            list_p1.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "93001",
+                                "author_id": "10",
+                                "created_at": "2026-12-22T05:00:00Z",
+                                "text": "Short truncated...",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "10", "username": "alice"}]},
+                        "meta": {"next_token": "tok_list_2"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            list_p2 = root / "list_p2.json"
+            list_p2.write_text(json.dumps({"data": [], "meta": {}}), encoding="utf-8")
+
+            site_g2 = root / "site_g2.json"
+            site_g2.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "93002",
+                                "author_id": "20",
+                                "created_at": "2026-12-22T06:00:00Z",
+                                "text": "Site g2 sample post",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "20", "username": "bob"}]},
+                        "meta": {"next_token": "tok_g2_next"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            site_g3 = root / "site_g3.json"
+            site_g3.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "93003",
+                                "author_id": "30",
+                                "created_at": "2026-12-22T07:00:00Z",
+                                "text": "Site g3 complete post",
+                            }
+                        ],
+                        "includes": {"users": [{"id": "30", "username": "carol"}]},
+                        "meta": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            byids_p = root / "byids.json"
+            byids_p.write_text(
+                json.dumps(
+                    {
+                        "data": [
+                            {
+                                "id": "93001",
+                                "author_id": "10",
+                                "created_at": "2026-12-22T05:00:00Z",
+                                "text": "Short truncated...",
+                                "note_tweet": {"text": "Full expanded long note_tweet body for 93001"},
+                            },
+                            {
+                                "id": "93004",
+                                "author_id": "40",
+                                "created_at": "2026-12-22T08:00:00Z",
+                                "text": "New in-window by_ids tweet",
+                            },
+                            {
+                                "id": "93005",
+                                "author_id": "50",
+                                "created_at": "2026-12-21T20:00:00Z",
+                                "text": "Out-of-window leaked by_ids tweet",
+                            },
+                        ],
+                        "includes": {
+                            "users": [
+                                {"id": "10", "username": "alice"},
+                                {"id": "40", "username": "dave"},
+                                {"id": "50", "username": "eve"},
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            out_dir = root / "out"
+            bundle = root / "bundle.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "ai",
+                    "--list-tag", "ai_list",
+                    "--list", str(list_p1), str(list_p2),
+                    "--site", f"g2={site_g2}", f"g3={site_g3}",
+                    "--byids", str(byids_p),
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--out", str(out_dir),
+                    "--export-bundle", str(bundle),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            bdoc = json.loads(bundle.read_text(encoding="utf-8"))
+            self.assertEqual(bdoc["run_status"], "partial")
+            self.assertEqual(bdoc["coverage"]["status"], "partial")
+            self.assertEqual(bdoc["coverage"]["incomplete_groups"], ["g2"])
+
+            by_tid = {t["id"]: t for t in bdoc["tweets"]}
+            self.assertEqual(set(by_tid.keys()), {"93001", "93002", "93003", "93004"})
+            self.assertIn("Full expanded long note_tweet body", by_tid["93001"]["text"])
+            self.assertIn("by_ids", by_tid["93001"]["sources"])
+            self.assertNotIn("93005", by_tid)
+
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["groups"]["by_ids"]["out_of_window_dropped"], 1)
+            self.assertTrue(summary["groups"]["g2"]["has_more"])
+            self.assertFalse(summary["groups"]["g3"]["has_more"])
+            self.assertFalse(summary["groups"]["ai_list"]["has_more"])
+
+            digest_txt = (out_dir / "digest.md").read_text(encoding="utf-8")
+            self.assertIn("Merged unique tweets (all groups incl. by_ids): 4", digest_txt)
+
+            out_dir2 = root / "out2"
+            bundle2 = root / "bundle2.json"
+            proc2 = subprocess.run(
+                [
+                    sys.executable,
+                    str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                    "--profile", "ai",
+                    "--list-tag", "ai_list",
+                    "--list", str(list_p1), str(list_p2),
+                    "--site", f"g3={site_g3}",
+                    "--byids", str(byids_p),
+                    "--include-out-of-window-byids",
+                    "--start", "2026-12-22T00:00:00Z",
+                    "--end", "2026-12-23T00:00:00Z",
+                    "--out", str(out_dir2),
+                    "--export-bundle", str(bundle2),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            bdoc2 = json.loads(bundle2.read_text(encoding="utf-8"))
+            self.assertEqual(bdoc2["run_status"], "complete")
+            self.assertEqual(bdoc2["coverage"]["incomplete_groups"], [])
+            self.assertIn("93005", {t["id"] for t in bdoc2["tweets"]})
+
+    def test_render_prompt_includes_explicit_data_pack_path_and_or_parens_rule(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "templates", root / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", root / "box_tools")
+            (root / "rosters").mkdir()
+            (root / "profiles").mkdir()
+            (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+
+            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw["profile"] = "demo_path"
+            raw["paths"]["roster_file"] = "rosters/demo.json"
+            raw["paths"]["grok_pack_subdir"] = "grok-packs/demo_path"
+            p_yml = root / "profiles" / "demo_path.yaml"
+            p_yml.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+            loaded = xwire_config.load_profile(profile_file=p_yml, project_root=root)
+            res = render_prompt.render_profile(loaded, project_root=root, out_dir=root / "build")
+            rendered = Path(res["prompt_path"]).read_text(encoding="utf-8")
+            self.assertIn("/data/grok-packs/demo_path/YYYY-MM-DD.json", rendered)
+            self.assertIn("禁止通过查找昨日文件是否存在来猜测目录", rendered)
+            self.assertIn("所有 `OR` 子句必须用圆括号包裹", rendered)
+
 if __name__ == "__main__":
     unittest.main()
