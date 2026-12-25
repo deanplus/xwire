@@ -156,7 +156,7 @@ def _classify_page_payload(payload: Any, *, require_created_at: bool = True) -> 
         return False, f"http_status_{status}"
 
     meta = payload.get("meta")
-    if meta is not None and not isinstance(meta, dict):
+    if "meta" in payload and not isinstance(meta, dict):
         return False, "invalid_meta_type"
     meta_dict = meta if isinstance(meta, dict) else {}
 
@@ -221,7 +221,22 @@ def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
 
     Files without an explicit page number suffix use their own stem as a distinct chain
     (page 1) so unrelated unnumbered slices never collapse into a shared _default chain.
+    If payload or meta explicitly declares `page_num`, validate it strictly before any
+    filename fallback so invalid values (e.g. `true`, `null`, `0`) fail closed.
     """
+    stem = path.stem
+    m = _PAGE_SUFFIX_EXPLICIT_RE.match(stem)
+    m2 = _PAGE_SUFFIX_NUMERIC_RE.match(stem) if not m else None
+    if m:
+        stem_chain = m.group(1).rstrip("_-") or "_default"
+        stem_page: int | None = int(m.group(2))
+    elif m2:
+        stem_chain = m2.group(1).rstrip("_-") or "_default"
+        stem_page = int(m2.group(2))
+    else:
+        stem_chain = stem
+        stem_page = 1
+
     if isinstance(payload, dict):
         meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
         explicit_chain = (
@@ -230,21 +245,25 @@ def _infer_chain_and_page(payload: Any, path: Path) -> tuple[str, int | None]:
             or meta.get("slice_id")
             or meta.get("chain_id")
         )
-        raw_page = payload.get("page_num") if payload.get("page_num") is not None else meta.get("page_num")
-        explicit_page = _valid_page_num(raw_page)
-        if isinstance(explicit_chain, str) and explicit_chain.strip():
-            return explicit_chain.strip(), explicit_page
+        chain_name = (
+            explicit_chain.strip()
+            if isinstance(explicit_chain, str) and explicit_chain.strip()
+            else None
+        )
+        has_top_page = "page_num" in payload
+        has_meta_page = "page_num" in meta
+        if has_top_page or has_meta_page:
+            top_valid = _valid_page_num(payload["page_num"]) if has_top_page else None
+            meta_valid = _valid_page_num(meta["page_num"]) if has_meta_page else None
+            if has_top_page and has_meta_page:
+                resolved_page = top_valid if (top_valid is not None and top_valid == meta_valid) else None
+            else:
+                resolved_page = top_valid if has_top_page else meta_valid
+            return (chain_name or stem_chain), resolved_page
+        if chain_name is not None:
+            return chain_name, None
 
-    stem = path.stem
-    m = _PAGE_SUFFIX_EXPLICIT_RE.match(stem)
-    if m:
-        prefix = m.group(1).rstrip("_-")
-        return (prefix or "_default"), int(m.group(2))
-    m2 = _PAGE_SUFFIX_NUMERIC_RE.match(stem)
-    if m2:
-        prefix = m2.group(1).rstrip("_-")
-        return (prefix or "_default"), int(m2.group(2))
-    return stem, 1
+    return stem_chain, stem_page
 
 
 def _is_reply_or_pure_rt(tw: dict[str, Any]) -> bool:
@@ -655,8 +674,8 @@ def main(argv: list[str] | None = None) -> None:
             c_status = c_payload.get("status")
             if isinstance(c_status, int) and not isinstance(c_status, bool) and c_status >= 400:
                 counts_errors.append(f"counts_http_status_{c_status}:{counts_path.name}")
-            c_meta = c_payload.get("meta")
-            if c_meta is not None:
+            if "meta" in c_payload:
+                c_meta = c_payload["meta"]
                 if not isinstance(c_meta, dict):
                     counts_errors.append(f"counts_invalid_meta:{counts_path.name}")
                 elif "next_token" in c_meta and c_meta.get("next_token") is not None:

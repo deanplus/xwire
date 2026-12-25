@@ -26,12 +26,21 @@ import re
 import sys
 
 PAIR_RE = re.compile(
-    r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/([0-9]{1,20})\b"
+    r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/status/([0-9]{1,20})\b",
+    re.IGNORECASE,
 )
 ANON_STATUS_RE = re.compile(
     r"https?://(?:(?:www|mobile)\.)?(?:x|twitter)\.com/i/(?:web/)?status/([0-9]{1,20})\b",
     re.IGNORECASE,
 )
+ANY_STATUS_URL_RE = re.compile(
+    r"https?://[^\s)\]>\"'`]+/status/([0-9]{1,20})\b",
+    re.IGNORECASE,
+)
+
+
+def _reject_json_constant(val: str) -> None:
+    raise ValueError(f"invalid non-finite JSON constant: {val}")
 
 
 def _parse_strict_json_file(path: Path) -> tuple[list[object], str | None]:
@@ -44,8 +53,8 @@ def _parse_strict_json_file(path: Path) -> tuple[list[object], str | None]:
     if not text.strip():
         return [], f"{path}: empty JSON file"
     try:
-        return [json.loads(text)], None
-    except json.JSONDecodeError as exc:
+        return [json.loads(text, parse_constant=_reject_json_constant)], None
+    except (json.JSONDecodeError, ValueError) as exc:
         return [], f"{path}: invalid JSON: {exc}"
 
 
@@ -62,8 +71,8 @@ def _parse_strict_jsonl_file(path: Path) -> tuple[list[object], str | None]:
         if not stripped:
             continue
         try:
-            objs.append(json.loads(stripped))
-        except json.JSONDecodeError as exc:
+            objs.append(json.loads(stripped, parse_constant=_reject_json_constant))
+        except (json.JSONDecodeError, ValueError) as exc:
             return [], f"{path}: invalid JSONL line {lineno}: {exc}"
     if not objs:
         return [], f"{path}: empty JSONL file"
@@ -80,8 +89,8 @@ def _parse_strict_json_or_jsonl_file(path: Path) -> tuple[list[object], str | No
     if not text.strip():
         return [], f"{path}: empty structured .txt file"
     try:
-        return [json.loads(text)], None
-    except json.JSONDecodeError:
+        return [json.loads(text, parse_constant=_reject_json_constant)], None
+    except (json.JSONDecodeError, ValueError):
         pass
     objs: list[object] = []
     for line in text.splitlines():
@@ -89,8 +98,8 @@ def _parse_strict_json_or_jsonl_file(path: Path) -> tuple[list[object], str | No
         if not stripped:
             continue
         try:
-            objs.append(json.loads(stripped))
-        except json.JSONDecodeError as exc:
+            objs.append(json.loads(stripped, parse_constant=_reject_json_constant))
+        except (json.JSONDecodeError, ValueError) as exc:
             return [], f"{path}: non-JSON or malformed structured .txt: {exc}"
     if not objs:
         return [], f"{path}: empty structured .txt file"
@@ -343,24 +352,34 @@ def main(argv: list[str] | None = None) -> None:
     anonymous_links: list[dict[str, str]] = []
     checked = 0
 
-    for handle, tid in PAIR_RE.findall(brief_text):
-        if handle.lower() == "i":
+    for m in ANY_STATUS_URL_RE.finditer(brief_text):
+        raw_url = m.group(0)
+        anon_m = ANON_STATUS_RE.fullmatch(raw_url)
+        if anon_m:
+            anonymous_links.append({"status_id": anon_m.group(1), "url": raw_url})
             continue
+        pair_m = PAIR_RE.fullmatch(raw_url)
+        if pair_m:
+            handle, tid = pair_m.group(1), pair_m.group(2)
+            if handle.lower() == "i":
+                anonymous_links.append({"status_id": tid, "url": raw_url})
+                continue
+            checked += 1
+            expected = id_to_handles.get(tid)
+            if not expected:
+                unverified_pairs.append({"status_id": tid, "brief_handle": handle})
+            elif handle.lower() not in expected:
+                mismatches.append(
+                    {
+                        "status_id": tid,
+                        "brief_handle": handle,
+                        "expected_handles": ",".join(sorted(expected)),
+                    }
+                )
+            continue
+        # Unrecognized host or non-standard status path: never silently skip
         checked += 1
-        expected = id_to_handles.get(tid)
-        if not expected:
-            unverified_pairs.append({"status_id": tid, "brief_handle": handle})
-        elif handle.lower() not in expected:
-            mismatches.append(
-                {
-                    "status_id": tid,
-                    "brief_handle": handle,
-                    "expected_handles": ",".join(sorted(expected)),
-                }
-            )
-
-    for m in ANON_STATUS_RE.finditer(brief_text):
-        anonymous_links.append({"status_id": m.group(1), "url": m.group(0)})
+        unverified_pairs.append({"status_id": m.group(1), "brief_handle": "", "url": raw_url})
 
     ok = (
         len(mismatches) == 0

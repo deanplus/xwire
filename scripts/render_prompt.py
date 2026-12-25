@@ -314,6 +314,7 @@ def render_profile(
         "grok_box.box_workdir",
     )
     box_prompt_filename = str(box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md")
+    prompt_build_filename = f"grok-bot-{profile_name}.md"
     manifest_box_target_path = xwire_config._validate_canonical_box_path(
         box.get("manifest_box_target_path") or f"{box_workdir}/{manifest_name}",
         "grok_box.manifest_box_target_path",
@@ -350,6 +351,8 @@ def render_profile(
         .replace("{{grok_pack_subdir}}", paths["grok_pack_subdir"])
         .replace("{{grok_pack_dir_display}}", grok_pack_dir_display)
         .replace("{{manifest_box_target_path}}", manifest_box_target_path)
+        .replace("{{prompt_build_filename}}", prompt_build_filename)
+        .replace("{{prompt_box_target_path}}", prompt_box_target_path)
         .replace("{{roster_box_target_path}}", box_roster_path)
         .replace("{{roster_file}}", paths["roster_file"])
         .replace("{{hourly_reconciliation_b3_note}}", hourly_reconciliation_b3_note)
@@ -766,6 +769,7 @@ def verify_box_preflight(
             verified.append("roster")
 
     # 2. Rendered prompt artifact check
+    exp_prompt_build_file = f"grok-bot-{effective_profile['profile']}.md"
     if (
         not isinstance(prompt_meta, dict)
         or not _is_valid_sha256(prompt_meta.get("sha256"))
@@ -774,6 +778,12 @@ def verify_box_preflight(
         blocking_errors.append("Manifest prompt metadata is incomplete or lacks a valid SHA-256")
     else:
         prompt_target_ok = "prompt" not in colliding_owners
+        if prompt_meta.get("build_file") != exp_prompt_build_file:
+            blocking_errors.append(
+                f"Manifest prompt build_file mismatch: manifest={prompt_meta.get('build_file')!r} "
+                f"expected={exp_prompt_build_file!r}"
+            )
+            prompt_target_ok = False
         if prompt_target_norm != exp_prompt_target:
             blocking_errors.append(
                 f"Manifest prompt box_target_path mismatch: manifest={prompt_target_norm!r} expected={exp_prompt_target!r}"
@@ -971,15 +981,41 @@ def check_box_drift(
 ) -> dict[str, Any]:
     """Detect unknown Box-side drift against last_verified_box_sha256 without overwriting."""
     state_file = sync_state_dir / f"{profile}.json"
-    if not state_file.is_file():
+    if not state_file.exists() and not state_file.is_symlink():
         return {"drift_detected": False, "reason": "no_prior_baseline"}
-    state = json.loads(state_file.read_text(encoding="utf-8"))
-    last_sha = state.get("last_verified_box_sha256")
-    last_text = state.get("last_verified_box_text", "")
+    if not state_file.is_file():
+        return {
+            "drift_detected": True,
+            "reason": "invalid_baseline",
+            "error": f"baseline state is not a regular file: {state_file}",
+        }
+    try:
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return {
+            "drift_detected": True,
+            "reason": "invalid_baseline",
+            "error": f"corrupt baseline state JSON: {exc}",
+        }
+    if not isinstance(state, dict) or not _is_valid_sha256(state.get("last_verified_box_sha256")):
+        return {
+            "drift_detected": True,
+            "reason": "invalid_baseline",
+            "error": "baseline state missing valid 64-hex last_verified_box_sha256",
+        }
+    last_sha = str(state["last_verified_box_sha256"])
+    raw_last_text = state.get("last_verified_box_text", "")
+    if not isinstance(raw_last_text, str):
+        return {
+            "drift_detected": True,
+            "reason": "invalid_baseline",
+            "error": "baseline state last_verified_box_text must be a string",
+        }
+    last_text = raw_last_text
     if current_box_text is None:
         return {"drift_detected": True, "reason": "box_file_missing", "drift_dir": None}
     current_sha = sha256_bytes(current_box_text.encode("utf-8"))
-    if last_sha and current_sha != last_sha:
+    if current_sha != last_sha:
         drifts_dir = sync_state_dir / "drifts"
         drifts_dir.mkdir(parents=True, exist_ok=True)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1150,18 +1186,20 @@ def main(argv: list[str] | None = None) -> None:
             resolver = _build_box_root_resolver(box_root_p, str(box_wd), escape_errors)
             mode_label = "box_root"
         else:
-            # Verify against local build/ & repo files (never claims remote Box verification)
+            # Verify against trusted canonical local build/ & repo paths from authoritative profile
+            # (never trust manifest build_file / source_in_repo to pick local files).
             local_map: dict[str, Path] = {}
-            if isinstance(manifest_doc, dict):
-                p_meta = manifest_doc.get("prompt")
-                if isinstance(p_meta, dict) and p_meta.get("box_target_path") and p_meta.get("build_file"):
-                    local_map[str(p_meta["box_target_path"])] = manifest_path.parent / str(p_meta["build_file"])
-                r_meta = manifest_doc.get("roster")
-                if isinstance(r_meta, dict) and r_meta.get("box_target_path") and r_meta.get("source_in_repo"):
-                    local_map[str(r_meta["box_target_path"])] = xwire_config.PROJECT_ROOT / str(r_meta["source_in_repo"])
-                for d_item in manifest_doc.get("runtime_deps") or []:
-                    if isinstance(d_item, dict) and d_item.get("box_target_path") and d_item.get("source_in_repo"):
-                        local_map[str(d_item["box_target_path"])] = xwire_config.PROJECT_ROOT / str(d_item["source_in_repo"])
+            if exp_prof is not None:
+                exp_box = exp_prof.get("grok_box") or {}
+                exp_paths = exp_prof.get("paths") or {}
+                canonical_prompt_file = manifest_path.parent / f"grok-bot-{exp_prof['profile']}.md"
+                if exp_box.get("prompt_box_target_path"):
+                    local_map[str(exp_box["prompt_box_target_path"])] = canonical_prompt_file
+                if exp_box.get("box_roster_path") and exp_paths.get("roster_path"):
+                    local_map[str(exp_box["box_roster_path"])] = Path(str(exp_paths["roster_path"]))
+                for d_item in exp_box.get("runtime_deps") or []:
+                    if isinstance(d_item, dict) and d_item.get("box_target_path") and d_item.get("resolved_source_path"):
+                        local_map[str(d_item["box_target_path"])] = Path(str(d_item["resolved_source_path"]))
 
             def _local_resolver(target: str) -> bytes | None:
                 p = local_map.get(target)

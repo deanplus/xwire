@@ -209,7 +209,7 @@ def _collect_profile_inventory(
     """Return (deduped report_entries, unique resolved work_roots) across disk profiles + PROFILES + active_profile."""
     d_root = data_root if data_root is not None else DATA_ROOT
     explicit_w_root = wiki_root if wiki_root is not None else _EXPLICIT_WIKI_ROOT
-    disk_profiles: dict[str, dict[str, Any]] = {}
+    disk_profiles: list[dict[str, Any]] = []
     skip_real_disk = _IN_SELF_TEST and PROJECT_ROOT.resolve() == xwire_config.PROJECT_ROOT.resolve()
     profiles_dir = PROJECT_ROOT / "profiles"
     if not skip_real_disk and profiles_dir.is_dir():
@@ -228,7 +228,7 @@ def _collect_profile_inventory(
                     sys.exit(f"Profile config error in {yml}: {exc}")
                 continue
             cfg = xwire_config.to_xurl_profile_dict(loaded)
-            disk_profiles[cfg["name"]] = cfg
+            disk_profiles.append(cfg)
 
     report_entries: list[tuple[str, dict[str, Any]]] = []
     root_to_idx: dict[Path, int] = {}
@@ -254,8 +254,8 @@ def _collect_profile_inventory(
         used_labels.add(label)
         report_entries.append((label, cfg))
 
-    for pname in sorted(disk_profiles):
-        _add_entry(disk_profiles[pname], is_override_source=False)
+    for cfg in disk_profiles:
+        _add_entry(cfg, is_override_source=False)
     for pname in sorted(PROFILES):
         _add_entry(PROFILES[pname], is_override_source=True)
     if active_profile is not None:
@@ -4712,10 +4712,17 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         full_list = any(g.get("tag") == main_tag and g.get("status") == "complete"
                         and g.get("raw_count", 0) and not g.get("has_more_token")
                         for g in fresh_results)
-        if (prev_valid_count and (degraded_any or not merged or (had_list and not full_list))) or (
-            not prev_valid_count and has_abort_signal
-        ):
-            reason_tag = "degraded_rerun" if prev_valid_count else "aborted_partial_first_run"
+        has_prior_published = prev_manifest_obj is not None
+        prior_had_nonempty = prev_valid_count > 0
+        if (
+            has_prior_published
+            and (
+                degraded_any
+                or (prior_had_nonempty and not merged)
+                or (had_list and not full_list)
+            )
+        ) or (not has_prior_published and has_abort_signal):
+            reason_tag = "degraded_rerun" if has_prior_published else "aborted_partial_first_run"
             manifest["run_status"] = manifest["coverage"]["status"] = "partial"
             manifest["tweets_file"] = "tweets_merged.partial.json"
             atomic_write_text(out_dir / "tweets_merged.partial.json", merged_json)
@@ -6435,7 +6442,7 @@ def cmd_summary(
                 except Exception as exc:
                     sys.exit(f"Corrupt sibling manifest {sibling_manifest}: {exc}")
                 manifest = loaded_m
-                if "tweets_sha256" in loaded_m and loaded_m.get("tweets_sha256") is not None:
+                if "tweets_sha256" in loaded_m:
                     sha_val = loaded_m.get("tweets_sha256")
                     if not isinstance(sha_val, str) or not re.fullmatch(r"[0-9a-f]{64}", sha_val):
                         sys.exit(f"Corrupt sibling manifest {sibling_manifest}: invalid tweets_sha256")

@@ -27,6 +27,10 @@ import sys
 STATUS_ID_RE = re.compile(r"/status/([0-9]{1,20})\b")
 
 
+def _reject_json_constant(val: str) -> None:
+    raise ValueError(f"invalid non-finite JSON constant: {val}")
+
+
 def _parse_strict_json_file(path: Path) -> tuple[list[object], str | None]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -37,8 +41,8 @@ def _parse_strict_json_file(path: Path) -> tuple[list[object], str | None]:
     if not text.strip():
         return [], f"{path}: empty JSON file"
     try:
-        return [json.loads(text)], None
-    except json.JSONDecodeError as exc:
+        return [json.loads(text, parse_constant=_reject_json_constant)], None
+    except (json.JSONDecodeError, ValueError) as exc:
         return [], f"{path}: invalid JSON: {exc}"
 
 
@@ -55,8 +59,8 @@ def _parse_strict_jsonl_file(path: Path) -> tuple[list[object], str | None]:
         if not stripped:
             continue
         try:
-            objs.append(json.loads(stripped))
-        except json.JSONDecodeError as exc:
+            objs.append(json.loads(stripped, parse_constant=_reject_json_constant))
+        except (json.JSONDecodeError, ValueError) as exc:
             return [], f"{path}: invalid JSONL line {lineno}: {exc}"
     if not objs:
         return [], f"{path}: empty JSONL file"
@@ -73,8 +77,8 @@ def _parse_strict_json_or_jsonl_file(path: Path) -> tuple[list[object], str | No
     if not text.strip():
         return [], f"{path}: empty structured .txt file"
     try:
-        return [json.loads(text)], None
-    except json.JSONDecodeError:
+        return [json.loads(text, parse_constant=_reject_json_constant)], None
+    except (json.JSONDecodeError, ValueError):
         pass
     objs: list[object] = []
     for line in text.splitlines():
@@ -82,8 +86,8 @@ def _parse_strict_json_or_jsonl_file(path: Path) -> tuple[list[object], str | No
         if not stripped:
             continue
         try:
-            objs.append(json.loads(stripped))
-        except json.JSONDecodeError as exc:
+            objs.append(json.loads(stripped, parse_constant=_reject_json_constant))
+        except (json.JSONDecodeError, ValueError) as exc:
             return [], f"{path}: non-JSON or malformed structured .txt: {exc}"
     if not objs:
         return [], f"{path}: empty structured .txt file"

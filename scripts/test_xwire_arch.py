@@ -3202,6 +3202,249 @@ class TestFullReviewFixesWS1toWS4(unittest.TestCase):
                 render_prompt.main(["--check-drift", "demo", "--box-prompt-file", str(drifted_file), "--sync-state-dir", str(sync_dir)])
             self.assertEqual(cm_dr.exception.code, 2)
 
+    def test_pipeline_and_configuration_regressions(self) -> None:
+        """Exercise configuration, offline integrity and roster validation."""
+        orig_profiles = dict(xurl_daily.PROFILES)
+        orig_proj = xurl_daily.PROJECT_ROOT
+        orig_data = xurl_daily.DATA_ROOT
+        orig_exp_wiki = xurl_daily._EXPLICIT_WIKI_ROOT
+        orig_cache = xurl_daily.DEFAULT_SHARED_CACHE
+        def _restore():
+            xurl_daily.PROFILES.clear()
+            xurl_daily.PROFILES.update(orig_profiles)
+            xurl_daily.PROJECT_ROOT = orig_proj
+            xurl_daily.DATA_ROOT = orig_data
+            xurl_daily._EXPLICIT_WIKI_ROOT = orig_exp_wiki
+            xurl_daily.DEFAULT_SHARED_CACHE = orig_cache
+        self.addCleanup(_restore)
+
+        base_yaml = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
+
+            # B1: Empty official snapshot (0 rows, run_status=empty) MUST NOT regress to partial on --allow-partial-roster rerun
+            xurl_daily.use_fixture_profiles(data_root=root / "b1_data", wiki_root=root / "b1_wiki")
+            complete_r = root / "b1_complete.json"
+            complete_r.write_text(
+                json.dumps({"profile": "ai", "list_id": "1000000000000000001", "roster_completeness": "complete_snapshot", "count": 1, "handles": ["alice"]}),
+                encoding="utf-8",
+            )
+            partial_r = root / "b1_partial.json"
+            partial_r.write_text(
+                json.dumps({"profile": "ai", "list_id": "1000000000000000001", "roster_completeness": "partial_seed", "count": 1, "handles": ["alice"]}),
+                encoding="utf-8",
+            )
+            fx_empty = {
+                "tweets": [], "authors": {}, "succeeded_handles": ["alice"],
+                "failed_handles": [], "contract_error_handles": [], "truncated_handles": [],
+                "errors": {}, "rate_limited": False,
+            }
+            b1_dir = root / "b1_empty_official"
+            with mock.patch.object(xurl_daily, "DEFAULT_SHARED_CACHE", root / "b1_shared" / "sh.json"), \
+                    mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"), \
+                    mock.patch.object(xurl_daily, "_now_bj", return_value=now), \
+                    mock.patch.object(xurl_fx, "fetch_handle_timelines", return_value=fx_empty), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                xurl_daily.main([
+                    "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid",
+                    "--roster-file", str(complete_r), "--cutoff", "2026-12-23 08:00:00",
+                    "--prev-cutoff", "2026-12-22 08:00:00", "--out-dir", str(b1_dir),
+                    "--cache-file", str(root / "b1_c.json"), "--no-seed-local", "--resolve-authors", "none",
+                ])
+                m_empty = json.loads((b1_dir / "manifest.json").read_text())
+                self.assertEqual(m_empty["run_status"], "empty")
+                self.assertEqual(m_empty["merged_unique_tweets"], 0)
+
+                # Degraded rerun (--allow-partial-roster) MUST protect official empty manifest & exit 1
+                with self.assertRaises(SystemExit) as cm_b1:
+                    xurl_daily.main([
+                        "--profile", "ai", "fetch", "--mode", "list-only", "--list-backend", "fx-hybrid",
+                        "--roster-file", str(partial_r), "--allow-partial-roster",
+                        "--cutoff", "2026-12-23 08:01:00", "--prev-cutoff", "2026-12-22 08:00:00",
+                        "--out-dir", str(b1_dir), "--cache-file", str(root / "b1_c.json"),
+                        "--no-seed-local", "--resolve-authors", "none",
+                    ])
+                self.assertEqual(cm_b1.exception.code, 1)
+                self.assertEqual(json.loads((b1_dir / "manifest.json").read_text())["run_status"], "empty")
+                self.assertTrue((b1_dir / "manifest.partial.json").exists())
+
+            # B2: Local --verify-preflight binds strictly to canonical grok-bot-<profile>.md (rejects build_file swap),
+            #     and B3 runbook references canonical Mac build/grok-bot-<profile>.md when box_prompt_filename differs.
+            b2_repo = root / "b2_repo"
+            shutil.copytree(REPO_ROOT / "templates", b2_repo / "templates")
+            shutil.copytree(REPO_ROOT / "box_tools", b2_repo / "box_tools")
+            (b2_repo / "profiles").mkdir()
+            (b2_repo / "rosters").mkdir()
+            (b2_repo / "rosters" / "example.md").write_text("| Handle |\n| --- |\n| @alice |\n", encoding="utf-8")
+            b2_raw = copy.deepcopy(base_yaml)  # profile=example_ai, box_prompt_filename=grok-bot-example.md
+            b2_yml = b2_repo / "profiles" / "example_ai.yaml"
+            b2_yml.write_text(yaml.safe_dump(b2_raw, sort_keys=False), encoding="utf-8")
+            b2_loaded = xwire_config.load_profile(profile_file=b2_yml, project_root=b2_repo)
+            b2_res = render_prompt.render_profile(b2_loaded, project_root=b2_repo, out_dir=b2_repo / "build")
+            b2_prompt_text = Path(b2_res["prompt_path"]).read_text(encoding="utf-8")
+            self.assertIn("build/grok-bot-example_ai.md", b2_prompt_text)
+            self.assertNotIn("build/grok-bot-example.md", b2_prompt_text)
+
+            # Remove canonical grok-bot-example_ai.md, put previous.md with matching hash in manifest -> MUST FAIL!
+            prev_md = b2_repo / "build" / "previous.md"
+            shutil.move(b2_res["prompt_path"], prev_md)
+            tampered_man = copy.deepcopy(b2_res["manifest"])
+            tampered_man["prompt"]["build_file"] = "previous.md"
+            tampered_man_path = b2_repo / "build" / "manifest-tampered.json"
+            tampered_man_path.write_text(json.dumps(tampered_man, indent=2), encoding="utf-8")
+            with mock.patch.object(xwire_config, "PROJECT_ROOT", b2_repo), \
+                    self.assertRaises(SystemExit) as cm_b2, contextlib.redirect_stdout(io.StringIO()):
+                render_prompt.main(["--verify-preflight", str(tampered_man_path)])
+            self.assertEqual(cm_b2.exception.code, 1)
+
+            # B3: Mixed-case host (X.com / TWITTER.COM) must NOT bypass check_authors.py!
+            b3_dir = root / "b3_assets"
+            b3_dir.mkdir()
+            (b3_dir / "tweets.json").write_text(json.dumps([
+                {"id": "12345", "text": "real", "author": {"username": "alice"}},
+            ]), encoding="utf-8")
+            b3_wrong = root / "b3_wrong.md"
+            b3_wrong.write_text("Link: https://X.com/bob/status/12345\n", encoding="utf-8")
+            b3_right = root / "b3_right.md"
+            b3_right.write_text("Link: https://TWITTER.COM/Alice/status/12345\n", encoding="utf-8")
+            r_b3_bad = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / "check_authors.py"), str(b3_wrong), str(b3_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r_b3_bad.returncode, 1)
+            d_b3_bad = json.loads(r_b3_bad.stdout)
+            self.assertEqual(d_b3_bad["checked_pairs"], 1)
+            self.assertEqual(len(d_b3_bad["mismatches"]), 1)
+            r_b3_ok = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / "check_authors.py"), str(b3_right), str(b3_dir)], capture_output=True, text=True, check=False)
+            self.assertEqual(r_b3_ok.returncode, 0, r_b3_ok.stdout)
+            self.assertEqual(json.loads(r_b3_ok.stdout)["checked_pairs"], 1)
+
+            # B4: page_num: true without explicit slice_id AND counts.meta: null must BOTH fail closed to partial!
+            b4_p_bool = root / "list_p1.json"
+            b4_p_bool.write_text(json.dumps({
+                "page_num": True,
+                "data": [{"id": "1", "author_id": "10", "created_at": "2026-12-24T10:10:00Z", "text": "t"}],
+                "meta": {"result_count": 1},
+            }), encoding="utf-8")
+            b4_bundle1 = root / "b4_b1.json"
+            subprocess.run([
+                sys.executable, str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                "--profile", "ai", "--list-tag", "ai_list", "--list", str(b4_p_bool),
+                "--start", "2026-12-24T10:00:00Z", "--end", "2026-12-24T11:00:00Z",
+                "--out", str(root / "b4_o1"), "--export-bundle", str(b4_bundle1),
+            ], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(b4_bundle1.read_text())["run_status"], "partial")
+
+            b4_p_ok = root / "ok_p1.json"
+            b4_p_ok.write_text(json.dumps({
+                "data": [{"id": "1", "author_id": "10", "created_at": "2026-12-24T10:10:00Z", "text": "t"}],
+                "meta": {"result_count": 1},
+            }), encoding="utf-8")
+            b4_c_null = root / "c_null_meta.json"
+            b4_c_null.write_text(json.dumps({
+                "data": [{"start": "2026-12-24T10:00:00Z", "end": "2026-12-24T11:00:00Z", "tweet_count": 1}],
+                "meta": None,
+            }), encoding="utf-8")
+            b4_bundle2 = root / "b4_b2.json"
+            subprocess.run([
+                sys.executable, str(BOX_TOOLS_DIR / "process_x_pages.py"),
+                "--profile", "ai", "--list-tag", "ai_list", "--list", str(b4_p_ok),
+                "--counts", str(b4_c_null), "--start", "2026-12-24T10:00:00Z", "--end", "2026-12-24T11:00:00Z",
+                "--out", str(root / "b4_o2"), "--export-bundle", str(b4_bundle2),
+            ], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(b4_bundle2.read_text())["run_status"], "partial")
+            self.assertTrue(any("counts_invalid_meta" in e for e in json.loads((root / "b4_o2" / "summary.json").read_text())["counts_reconciliation"]["errors"]))
+
+            # B5: Two disk YAMLs declaring the SAME profile name with distinct work_subdir retain BOTH roots in cost & digest protection!
+            b5_repo = root / "b5_repo"
+            b5_data = b5_repo / "data"
+            (b5_repo / "profiles").mkdir(parents=True)
+            (b5_repo / "rosters").mkdir()
+            b5_data.mkdir()
+            shutil.copytree(REPO_ROOT / "box_tools", b5_repo / "box_tools")
+            (b5_repo / "rosters" / "dup.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
+            d1 = self._make_profile_yaml(base_yaml, name="dup", work_subdir="old/work", list_id="1001", wiki_root=root)
+            d2 = self._make_profile_yaml(base_yaml, name="dup", work_subdir="new/work", list_id="1001", wiki_root=root)
+            (b5_repo / "profiles" / "a_dup.yaml").write_text(yaml.safe_dump(d1, sort_keys=False), encoding="utf-8")
+            (b5_repo / "profiles" / "b_dup.yaml").write_text(yaml.safe_dump(d2, sort_keys=False), encoding="utf-8")
+            xurl_daily.PROJECT_ROOT = b5_repo
+            xurl_daily.DATA_ROOT = b5_data
+            xurl_daily.PROFILES.clear()
+            entries_b5, roots_b5 = xurl_daily._collect_profile_inventory(data_root=b5_data, strict=True)
+            self.assertIn((b5_data / "old" / "work").resolve(), roots_b5)
+            self.assertIn((b5_data / "new" / "work").resolve(), roots_b5)
+            self.assertEqual(len(entries_b5), 2)
+            with self.assertRaises(SystemExit):
+                xurl_daily._validate_digest_out(
+                    b5_data / "old" / "work" / "2026-12-25" / "manifest.json",
+                    b5_data / "new" / "work" / "2026-12-25",
+                    b5_data / "xurl-daily" / "author_cache.json",
+                )
+
+            # B6: Historical summary --snapshot rejects explicit tweets_sha256: null / "", keeps genuine key absence compatible
+            b6_dir = root / "b6_hist"
+            b6_dir.mkdir()
+            snap_tw = b6_dir / "r1_tweets.json"
+            snap_tw.write_text("[]", encoding="utf-8")
+            snap_mf = b6_dir / "r1_manifest.json"
+            xurl_daily.use_fixture_profiles(data_root=root / "b6_data", wiki_root=root / "b6_wiki")
+            for bad_sha in (None, "", "not-a-sha"):
+                snap_mf.write_text(json.dumps({"profile": "ai", "tweets_sha256": bad_sha}), encoding="utf-8")
+                with self.assertRaises(SystemExit):
+                    xurl_daily.main(["--profile", "ai", "summary", "--snapshot", str(snap_tw), "--no-seed-local"])
+            snap_mf.write_text(json.dumps({"profile": "ai"}), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                xurl_daily.main(["--profile", "ai", "summary", "--snapshot", str(snap_tw), "--no-seed-local"])
+
+            # B7(a): Roster count mismatch fails closed; absent count stays compatible
+            b7_bad_r = root / "b7_bad_roster.json"
+            b7_bad_r.write_text(
+                json.dumps({"profile": "ai", "list_id": "1001", "roster_completeness": "complete_snapshot", "count": 2, "handles": ["alice"]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(xwire_config.ConfigError):
+                xwire_config.load_roster_for_fx_hybrid(b7_bad_r, expected_profile="ai", expected_list_id="1001")
+            b7_no_cnt = root / "b7_nocnt_roster.json"
+            b7_no_cnt.write_text(
+                json.dumps({"profile": "ai", "list_id": "1001", "roster_completeness": "complete_snapshot", "handles": ["alice"]}),
+                encoding="utf-8",
+            )
+            h_nc, _, meta_nc = xwire_config.load_roster_for_fx_hybrid(b7_no_cnt, expected_profile="ai", expected_list_id="1001")
+            self.assertEqual(h_nc, ["alice"])
+            self.assertTrue(meta_nc["is_complete"])
+
+            # B7(b): Non-finite JSON constants (NaN / Infinity) rejected by BOTH check_links.py and check_authors.py
+            b7_nan_dir = root / "b7_nan"
+            b7_nan_dir.mkdir()
+            (b7_nan_dir / "tweets.json").write_text('[{"id": "1", "text": "x", "author": {"username": "alice"}, "likes": NaN}]', encoding="utf-8")
+            b7_brief = root / "b7_brief.md"
+            b7_brief.write_text("https://x.com/alice/status/1\n", encoding="utf-8")
+            for tool in ("check_links.py", "check_authors.py"):
+                r_nan = subprocess.run([sys.executable, str(BOX_TOOLS_DIR / tool), str(b7_brief), str(b7_nan_dir)], capture_output=True, text=True, check=False)
+                self.assertEqual(r_nan.returncode, 1, tool)
+                self.assertTrue(json.loads(r_nan.stdout)["parse_errors"], tool)
+
+            # B8: Damaged drift baseline ({} or corrupt JSON) returns invalid_baseline + exit 2, while absent baseline returns no_prior_baseline
+            b8_sync = root / "b8_sync"
+            b8_sync.mkdir()
+            b8_prompt = root / "b8_prompt.md"
+            b8_prompt.write_text("hello prompt\n", encoding="utf-8")
+            # Absent baseline -> ok / no_prior_baseline
+            r_abs = render_prompt.check_box_drift(profile="demo", current_box_text="hello prompt\n", sync_state_dir=b8_sync)
+            self.assertFalse(r_abs["drift_detected"])
+            self.assertEqual(r_abs["reason"], "no_prior_baseline")
+            # Empty {} baseline -> drift_detected=True, reason=invalid_baseline, CLI exits 2
+            (b8_sync / "demo.json").write_text("{}", encoding="utf-8")
+            r_empty_b = render_prompt.check_box_drift(profile="demo", current_box_text="hello prompt\n", sync_state_dir=b8_sync)
+            self.assertTrue(r_empty_b["drift_detected"])
+            self.assertEqual(r_empty_b["reason"], "invalid_baseline")
+            with self.assertRaises(SystemExit) as cm_b8, contextlib.redirect_stdout(io.StringIO()):
+                render_prompt.main(["--check-drift", "demo", "--box-prompt-file", str(b8_prompt), "--sync-state-dir", str(b8_sync)])
+            self.assertEqual(cm_b8.exception.code, 2)
+            # Corrupt JSON baseline -> invalid_baseline
+            (b8_sync / "demo.json").write_text("{corrupt", encoding="utf-8")
+            r_corrupt = render_prompt.check_box_drift(profile="demo", current_box_text="hello prompt\n", sync_state_dir=b8_sync)
+            self.assertTrue(r_corrupt["drift_detected"])
+            self.assertEqual(r_corrupt["reason"], "invalid_baseline")
+
 
 if __name__ == "__main__":
     unittest.main()

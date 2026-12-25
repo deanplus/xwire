@@ -810,6 +810,13 @@ def load_roster_for_fx_hybrid(
     if path.suffix.lower() == ".json":
         doc = json.loads(raw_text)
         if isinstance(doc, dict):
+            if "count" in doc:
+                raw_count = doc.get("count")
+                if type(raw_count) is not int or raw_count != len(handles):
+                    raise ConfigError(
+                        f"Roster declared count={raw_count!r} does not match parsed unique valid handles "
+                        f"count={len(handles)} in {path.name}"
+                    )
             raw_prof = doc.get("profile")
             if raw_prof is not None and str(raw_prof).strip():
                 declared_profile = str(raw_prof).strip()
