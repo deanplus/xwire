@@ -119,3 +119,77 @@ class V2Local(unittest.TestCase):
         self.assertTrue(shadow.screen(policy, days)["candidate_for_controlled_trial"])
         self.assertFalse(shadow.screen(policy, days + [fail])["candidate_for_controlled_trial"])
         self.assertIsNone(shadow.screen(policy, [])["actual_savings"])
+
+    def test_v2_run_id_cannot_downgrade_to_legacy(self):
+        m = self.fetch("list-only")
+        stripped = {k: v for k, v in m.items() if k not in (
+            "collection_plan", "collection_plan_sha256", "baseline_sha256", "coverage_detail", "fetch_baseline_id")}
+        stripped["tweets_file"] = "tweets_merged.json"
+        with self.assertRaises(plans.BaselineError):
+            plans.verify(self.out, stripped)
+
+    def test_shadow_quiet_account_identity_and_cli(self):
+        import sys
+        import xurl_fx
+        roster = self.cfg["roster_file"] = self.root / "members_cli.json"
+        cfg = dict(self.cfg, data_root=self.root / "data")
+        doc = dict(profile="ai", list_id=cfg["list_id"], source="fixture", pagination_exhausted=True,
+                   roster_completeness="complete_snapshot", count=2,
+                   members=[dict(id="2", handle="Alice"), dict(id="3", handle="Bob")],
+                   exported_at="2026-12-20T00:00:00Z")
+        review = dict(profile="ai", endpoint=True, identity=True, replies=True, retweets=True,
+                      long_text=True, pinned=True, pagination=True, evidence="fixture only")
+        roster.write_text(json.dumps(doc))
+        review_path = self.root / "probe.json"
+        review_path.write_text(json.dumps(review))
+
+        # Quiet account (Bob) has an out-of-window non-RT tweet: identity is verified, 0 in-window tweets.
+        parsed_bob = xurl_fx.parse_handle_timeline(
+            {"tweets": [{"id": "99", "text": "older post", "created_at": "2026-12-20T12:00:00Z",
+                         "author": {"id": "3", "screen_name": "Bob"}}]},
+            "Bob", start_dt=dt.datetime(2026, 12, 22, 0, 0, tzinfo=dt.timezone.utc),
+            end_dt=dt.datetime(2026, 12, 23, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(parsed_bob["tweets"], [])
+        self.assertEqual(parsed_bob["asserted_authors"], [("3", "bob")])
+
+        # Mixed-case --critical works and CLI init/pair/summary run under macOS tempdir.
+        self.request.return_value["meta"].pop("next_token")
+        self.fetch("list-only")
+        self.request.side_effect = AssertionError("paid")
+        sample = dict(
+            tweets=[dict(id="1", author_id="2", username="Alice")],
+            succeeded_handles=["alice", "bob"], failed_handles=[], truncated_handles=[],
+            contract_error_handles=[], rate_limited=False, errors={},
+            handle_evidence={
+                "alice": dict(raw_count=1, in_window=1, asserted_authors=[("2", "alice")]),
+                "bob": dict(raw_count=1, in_window=0, asserted_authors=parsed_bob["asserted_authors"]),
+            },
+        )
+        with (mock.patch.object(shadow.xwire_config, "load_profile", return_value=None),
+              mock.patch.object(shadow.xwire_config, "to_xurl_profile_dict", return_value=cfg),
+              mock.patch.object(daily, "_fx_env_resolver", return_value=lambda: ({}, "")),
+              mock.patch.object(shadow.xurl_fx, "fetch_handle_timelines", return_value=sample)):
+            with mock.patch.object(sys, "argv", ["xwire_shadow.py", "--profile", "ai", "--experiment", "exp_1",
+                                                 "init", "--probe-review", str(review_path),
+                                                 "--critical", "Alice", "--high-volume", "1"]):
+                shadow.main()
+            pol_path = cfg["data_root"] / "fx-shadow" / "ai" / "exp_1" / "policy.json"
+            pol = json.loads(pol_path.read_bytes())
+            pol["frozen_at"] = "2026-12-21T00:00:00Z"
+            pol_path.chmod(0o600)
+            pol_path.write_text(json.dumps(pol))
+            with mock.patch.object(sys, "argv", ["xwire_shadow.py", "--profile", "ai", "--experiment", "exp_1",
+                                                 "pair", "--date", "2026-12-23", "--baseline", str(self.out)]):
+                rc = shadow.main()
+            self.assertEqual(rc, 0)
+            with mock.patch.object(sys, "argv", ["xwire_shadow.py", "--profile", "ai", "--experiment", "exp_1",
+                                                 "summary"]):
+                shadow.main()
+            day = json.loads((cfg["data_root"] / "fx-shadow" / "ai" / "exp_1" / "day-2026-12-23.json").read_bytes())
+            self.assertEqual(day["faults"], [])
+            self.assertEqual(day["unknown_identity"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

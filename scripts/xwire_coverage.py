@@ -81,8 +81,9 @@ def verify(root: Path, m: dict, *, pending_merge=False):
     """Validate before reuse. Recompute from immutable fetch, never today's profile."""
     base = m.get("fetch_baseline_id", "")
     markers = ("collection_plan", "collection_plan_sha256", "baseline_sha256", "coverage_detail")
-    if not any(k in m for k in markers) and not str(base).startswith("v2_") and not str(m.get("tweets_file")).startswith(
-            ("runs/v2_", "runs/m_v2_")):
+    if (not any(k in m for k in markers) and not str(base).startswith("v2_")
+            and not str(m.get("run_id", "")).startswith(("v2_", "m_v2_"))
+            and not str(m.get("tweets_file")).startswith(("runs/v2_", "runs/m_v2_"))):
         return None
     try:
         require(isinstance(base, str) and re.fullmatch(r"v2_[A-Za-z0-9_]+", base), "invalid fetch_baseline_id")

@@ -832,7 +832,18 @@ def parse_handle_timeline(
             malformed_items += 1
             continue
 
-        if exclude_retweets and _is_fx_retweet(item, text):
+        is_rt = _is_fx_retweet(item, text)
+        if not is_rt:
+            raw_author = item.get("author") if isinstance(item.get("author"), dict) else {}
+            raw_aid = str(
+                raw_author.get("id")
+                or raw_author.get("rest_id")
+                or item.get("author_id")
+                or ""
+            )
+            raw_reported = raw_author.get("screen_name") or raw_author.get("username") or item.get("username")
+            asserted_authors.add((raw_aid, str(raw_reported or "").lstrip("@").lower()))
+        if exclude_retweets and is_rt:
             continue
         if exclude_replies and _is_fx_reply(item):
             continue
@@ -852,8 +863,6 @@ def parse_handle_timeline(
             or item.get("author_id")
             or ""
         )
-        reported = author_obj.get("screen_name") or author_obj.get("username") or item.get("username")
-        asserted_authors.add((author_id, str(reported or "").lstrip("@").lower()))
         screen_name = str(
             author_obj.get("screen_name")
             or author_obj.get("username")

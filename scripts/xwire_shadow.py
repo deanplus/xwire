@@ -35,14 +35,16 @@ def freeze(profile, path, key_accounts, busy, probe):
             "inconsistent roster count")
     if "handles" in doc:
         require(sorted(h.lower() for h in doc["handles"]) == sorted(users.values()), "handle list mismatch")
-    require(key_accounts and set(key_accounts) <= set(users.values()) and busy > 0, "unknown key account or busy day")
+    critical = [h.strip().lstrip("@").lower() for h in key_accounts if isinstance(h, str) and h.strip()]
+    require(critical and len(critical) == len(key_accounts) and set(critical) <= set(users.values())
+            and type(busy) is int and busy > 0, "unknown key account or busy day")
     require(set(profile["list_filter"].split()) == {"-is:reply", "-is:retweet"}, "unsupported filters")
     require(probe.get("profile") == profile["name"] and all(probe.get(k) is True for k in
             ("endpoint", "identity", "replies", "retweets", "long_text", "pinned", "pagination"))
             and isinstance(probe.get("evidence"), str) and probe["evidence"].strip(), "probe not accepted")
     return dict(version=1, profile=profile["name"], roster_sha256=hashlib.sha256(raw).hexdigest(),
                 exported_at=exported.isoformat(), source=doc["source"], users=users, probe_review=probe,
-                critical=sorted(set(key_accounts)), high_volume=busy, post_rate=daily.RATE_POST_READ,
+                critical=sorted(set(critical)), high_volume=busy, post_rate=daily.RATE_POST_READ,
                 list_query=f"list:{profile['list_id']} {profile['list_filter']}", batch=10, pages=2, size=100,
                 cap=min(50, max(10, len(users)//4)), deadline=90, frozen_at=dt.datetime.now(dt.timezone.utc).isoformat())
 
@@ -86,7 +88,7 @@ def compare(policy, base, sample, elapsed):
     missing = sorted(truth.keys() - identities.keys())
     extra = sorted(identities.keys() - truth.keys())
     succeeded = {h.lower() for h in sample["succeeded_handles"]}
-    fallback = set(sample["failed_handles"]) | set(sample["truncated_handles"])
+    fallback = {h.lower() for h in sample["failed_handles"]} | {h.lower() for h in sample["truncated_handles"]}
     bound = (math.ceil(len(fallback)/policy["batch"]) * policy["pages"] * policy["size"] * policy["post_rate"])
     by_user = {}
     unknown_identity = []
@@ -122,8 +124,8 @@ def compare(policy, base, sample, elapsed):
 
 def screen(policy, days):
     require(all(d["policy"] == digest(policy) for d in days), "mixed experiment")
+    require(len(days) == len({d["date"] for d in days}), "duplicate day")
     paired = [d for d in days if d.get("official") is not None]
-    require(len(paired) == len({d["date"] for d in paired}), "duplicate day")
     n = sum(d["official"] for d in paired)
     recall = sum(d["intersection"] for d in paired)/n if n else None
     gross = sum(d["official_gross_estimate"] for d in paired)
@@ -152,8 +154,12 @@ def main():
     args = parser.parse_args()
     profile = xwire_config.to_xurl_profile_dict(xwire_config.load_profile(args.profile))
     require(match(RUN_ID, args.experiment), "experiment name")
-    root = profile["data_root"] / "fx-shadow" / args.profile / args.experiment
-    require(root.resolve() == root, "unsafe experiment directory")
+    shadow_root = profile["data_root"] / "fx-shadow"
+    prof_root = shadow_root / args.profile
+    root = prof_root / args.experiment
+    require(not any(p.is_symlink() for p in (shadow_root, prof_root, root))
+            and root.resolve().is_relative_to(profile["data_root"].resolve()),
+            "unsafe experiment directory")
     path = root / "policy.json"
     if args.action == "init":
         policy = freeze(profile, profile["roster_file"], args.critical, args.high_volume,
