@@ -44,6 +44,13 @@ def read(path, *, root=None):
     return resolved.read_bytes()
 
 
+def _local_checker(name):
+    direct = HERE / (name + ".py")
+    if direct.exists() or direct.is_symlink():
+        return read(direct, root=HERE)
+    return read(HERE.parent / "tools" / (name + ".py"), root=HERE.parent)
+
+
 def module(name, raw):
     # Never search sys.path or use stale bytecode for checkers from the manifest.
     obj = types.ModuleType(name)
@@ -79,7 +86,7 @@ def preflight(path, *, bind_runtime=True):
     if not bind_runtime:
         # Offline manifests are evidence, never an authority to execute downloaded dependencies.
         for name in ("check_links", "check_authors"):
-            require(files[name] == read(HERE / (name + ".py")), "untrusted checker version")
+            require(files[name] == _local_checker(name), "untrusted checker version")
         return m, {}
     return m, {n: module(n, files[n]) for n in ("check_links", "check_authors", "legacy_pages")}
 
@@ -97,7 +104,7 @@ def verify(args):
         require(args.profile is None or args.profile == profile, "profile mismatch")
     else:
         profile = args.profile
-    tools = {n: module(n, read(HERE / (n + ".py"))) for n in ("check_links", "check_authors")}
+    tools = {n: module(n, _local_checker(n)) for n in ("check_links", "check_authors")}
     raw = read(args.bundle)
     doc = pack.validate(loads(raw), profile=profile, date=args.date)
     if args.manifest:

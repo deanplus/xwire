@@ -253,6 +253,31 @@ class V2Box(unittest.TestCase):
         moved = next(r for r in doc["evidence_tweets"] if r["id"] == "4")
         self.assertEqual(set(moved["sources"]), {"by_ids", "list"})
         self.assertNotIn("4", doc["coverage_detail"]["tasks"][0]["ids"])
+        # Installed Box layout (scripts/process_x_pages.py + tools/check_*.py) supports standalone verify.
+        installed = subprocess.run([sys.executable, str(self.entry), "verify", str(self.out),
+                                    "--manifest", str(self.manifest), "--brief", str(self.brief)],
+                                   text=True, capture_output=True)
+        self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
+        self.assertTrue(json.loads(installed.stdout)["citations_verified"])
+        # Appending a second batch of by_ids after the first batch is fetched must preview cleanly,
+        # while unfrozen IDs in by_ids pages are still rejected.
+        self.new("two_batch_byids", new_end.isoformat())
+        self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", "two_batch_byids",
+                     "--start", new_start.isoformat(), "--end", new_end.isoformat(), "--prev-cutoff", new_end.isoformat()]
+        self.page("list", [tweet(1, new_start)], start=new_start, end=new_end)
+        self.page("site/main_search", [tweet(2, new_start)], start=new_start, end=new_end)
+        write(self.work / "tasks.json", dict(by_ids=["4"]))
+        self.invoke("preview")
+        write(self.work / "by_ids/b1_p1.json", dict(data=[tweet(4, START)]))
+        self.assertEqual(self.invoke("preview")["plan_status"], "met")
+        write(self.work / "by_ids/b2_p1.json", dict(data=[tweet(5, START)]))
+        self.invoke("preview", False)
+        (self.work / "by_ids/b2_p1.json").unlink()
+        write(self.work / "tasks.json", dict(by_ids=["4", "5"]))
+        detail = self.invoke("preview")
+        self.assertEqual(detail["plan_status"], "partial")
+        write(self.work / "by_ids/b2_p1.json", dict(data=[tweet(5, START)]))
+        self.assertEqual(self.invoke("preview")["plan_status"], "met")
         # A self-consistent copy of another runtime is not trusted for offline execution.
         dep = next(d for d in self.m["runtime_deps"] if d["name"] == "check_links")
         other = Path(dep["box_target_path"])

@@ -126,8 +126,9 @@ def bind(users, aid, handle):
 
 
 class Evidence:
-    def __init__(self, lib, c, selection):
+    def __init__(self, lib, c, selection, frozen_by_ids=()):
         self.lib, self.c, self.selection = lib, c, selection
+        self.frozen_by_ids = set(frozen_by_ids)
         self.pages, self.users, self.rows, self.notes = [], {}, {}, set()
         self.identities = {}
 
@@ -169,8 +170,8 @@ class Evidence:
                 return None, "filtered_out_of_window"
             if self.lib._is_reply_or_pure_rt(item):
                 return None, "filtered_reply_or_rt"
-        elif tid not in self.selection.get("by_ids", []):
-            raise ValueError("undeclared by_ids result")
+        elif tid not in self.frozen_by_ids:
+            raise ValueError("preview ID selection first")
         normalized = self.lib._normalize_tweet(dict(item, author_id=aid, username=self.users[aid],
                                                    created_at=created.isoformat()), {}, tag)
         if not normalized:
@@ -404,6 +405,7 @@ def evaluate(args, work, manifest, lib, last, previous):
     choices_doc, events = choices(work, c, previous)
     files = discover(work)
     frozen = previous["choices"] if previous else {}
+    frozen_by_ids = frozen.get("by_ids", [])
     for tag in files:
         if tag in {g["id"] for g in c["groups"] if g["when"] == "list_gap"}:
             require(tag in frozen.get("selected", []), "preview conditional selection first")
@@ -412,8 +414,8 @@ def evaluate(args, work, manifest, lib, last, previous):
         if tag.endswith("_extra"):
             require(tag[:-6] in frozen.get("extra", []), "preview additional screen first")
         if tag == "by_ids":
-            require(frozen.get("by_ids") == choices_doc.get("by_ids"), "preview ID selection first")
-    ev = Evidence(lib, c, choices_doc)
+            require(bool(frozen_by_ids), "preview ID selection first")
+    ev = Evidence(lib, c, choices_doc, frozen_by_ids)
     tasks = []
     def collect(tag, bounds, query, order, kind="exhaustive"):
         t, _ = ev.task(tag, files.pop(tag, {}), bounds, query, order, kind)
