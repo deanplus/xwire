@@ -797,6 +797,7 @@ def parse_handle_timeline(
     tweets: list[dict] = []
     oldest_dt: dt.datetime | None = None
     author_entry: dict[str, str] | None = None
+    asserted_authors = set()
     malformed_items = 0
 
     for item in raw_items:
@@ -851,6 +852,8 @@ def parse_handle_timeline(
             or item.get("author_id")
             or ""
         )
+        reported = author_obj.get("screen_name") or author_obj.get("username") or item.get("username")
+        asserted_authors.add((author_id, str(reported or "").lstrip("@").lower()))
         screen_name = str(
             author_obj.get("screen_name")
             or author_obj.get("username")
@@ -949,6 +952,7 @@ def parse_handle_timeline(
         "raw_count": len(raw_items),
         "malformed_items": malformed_items,
         "oldest_dt": oldest_dt,
+        "asserted_authors": sorted(asserted_authors),
         "truncated": truncated,
     }
 
@@ -1050,8 +1054,10 @@ def fetch_handle_timelines(
     tweets_by_id: dict[str, dict] = {}
     authors: dict[str, dict[str, str]] = {}
 
+    handle_evidence = {}
     if not clean_handles:
         return {
+            "handle_evidence": {},
             "tweets": [],
             "authors": {},
             "succeeded_handles": [],
@@ -1104,6 +1110,8 @@ def fetch_handle_timelines(
                 failed_handles.append(h)
             continue
         succeeded_handles.append(h)
+        handle_evidence[h.lower()] = dict(raw_count=parsed["raw_count"], in_window=len(parsed["tweets"]),
+                                          asserted_authors=parsed["asserted_authors"])
         if parsed.get("truncated"):
             truncated_handles.append(h)
         ae = parsed.get("author_entry")
@@ -1131,6 +1139,7 @@ def fetch_handle_timelines(
 
     return {
         "tweets": list(tweets_by_id.values()),
+        "handle_evidence": handle_evidence,
         "authors": authors,
         "succeeded_handles": succeeded_handles,
         "failed_handles": failed_handles,

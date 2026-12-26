@@ -3144,7 +3144,7 @@ def _legacy_tests(core) -> None:
                 "data": [{"id": "79001", "author_id": "999", "created_at": "2026-12-15T12:00:00Z", "text": "main2"}],
                 "meta": {"result_count": 1},
             },
-        ):
+        ) as blocked_request:
             try:
                 core.main(
                     [
@@ -3161,8 +3161,9 @@ def _legacy_tests(core) -> None:
             except SystemExit as exc:
                 assert exc.code == 1
         assert (out_sg2 / "manifest.json").read_bytes() == sg2_orig_bytes
-        partial_txt = (out_sg2 / "tweets_merged.partial.json").read_text(encoding="utf-8")
-        assert "EXTERNAL_DO_NOT_LEAK" not in partial_txt and "79999" not in partial_txt
+        # v2 detects the missing bound page before requests or writing partial results.
+        blocked_request.assert_not_called()
+        assert not (out_sg2 / "tweets_merged.partial.json").exists()
         _done()
 
         # 45. R3 P1-3: Partial-success responses (valid data + errors with synthetic secret) redact
@@ -3314,8 +3315,18 @@ def _legacy_tests(core) -> None:
                 ]
             )
         assert json.loads((out_r4a / "manifest.json").read_text(encoding="utf-8"))["merged_unique_tweets"] == 3
+        def model_pre_plan_snapshot(m):
+            # Historical R2/R3 counterexamples predate immutable plans. Use matching legacy identifiers.
+            for k in ("collection_plan", "collection_plan_sha256", "baseline_sha256", "coverage_detail"):
+                m.pop(k)
+            current = out_r4a / m["tweets_file"]
+            m["run_id"] = m["fetch_baseline_id"] = m["run_id"].removeprefix("v2_")
+            m["tweets_file"] = f"runs/{m['run_id']}_tweets.json"
+            (out_r4a / m["tweets_file"]).write_bytes(current.read_bytes())
+
         # Fixture: committed gap spans both later cutoffs. A shorter gap must not be reused.
         baseline = json.loads((out_r4a / "manifest.json").read_text())
+        model_pre_plan_snapshot(baseline)
         for g in baseline["groups"] + baseline["fetch_groups"]:
             if g["tag"] == "bot_gap":
                 g["end_time"] = "2026-12-15T00:00:02Z"
@@ -3379,6 +3390,7 @@ def _legacy_tests(core) -> None:
         # run merge to backfill page_sha256s into manifest.json, then tamper a gap tweet's text (same ID/count):
         # BOTH merge AND fetch --skip-gap MUST reject the tamper!
         r4b_m = json.loads((out_r4a / "manifest.json").read_text(encoding="utf-8"))
+        model_pre_plan_snapshot(r4b_m)
         for g in r4b_m["groups"]:
             g.pop("page_sha256s", None)
         for fg in r4b_m["fetch_groups"]:
@@ -5280,7 +5292,7 @@ def _credit_regressions(core):
         root = Path(d)
         scripts = root/"tmp"/"py-scripts"
         scripts.mkdir(parents=True)
-        for name in ("xurl_daily.py", "xurl_crypto_daily.py", "xurl_credits.py", "xurl_fx.py", "xurl_fx_runs.py", "xwire_config.py", "xwire_bundle.py"):
+        for name in ("xurl_daily.py", "xurl_crypto_daily.py", "xurl_credits.py", "xurl_fx.py", "xurl_fx_runs.py", "xwire_config.py", "xwire_bundle.py", "xwire_coverage.py"):
             shutil.copyfile(Path(core.__file__).with_name(name), scripts/name)
         prof_dir = scripts.parent / "profiles"
         prof_dir.mkdir(parents=True, exist_ok=True)

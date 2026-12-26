@@ -45,6 +45,7 @@ import xurl_fx
 import xurl_fx_runs
 import xwire_config
 import xwire_bundle
+import xwire_coverage as plans
 
 TZ_BJ = dt.timezone(dt.timedelta(hours=8))
 
@@ -3557,6 +3558,7 @@ def _published_tweets(out_dir, manifest):
     if not isinstance(prev_tweets, list):
         sys.exit("Snapshot check failed: published snapshot must be a JSON list")
 
+    plans.verify(out_dir, manifest)
     return prev_tweets, expected_sha
 
 
@@ -3589,7 +3591,11 @@ def _load_verified_snapshot(
 
 
 def _prior_fetch(out_dir, profile, report_date, cutoff):
-    pm, count = _load_verified_snapshot(out_dir, profile, report_date)
+    try:
+        pm, count = _load_verified_snapshot(out_dir, profile, report_date)
+    except plans.BaselineError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
     if pm is None:
         return None, 0
     previous = parse_bj_time(str(pm["cutoff_bj"]))
@@ -3892,6 +3898,29 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         save_budget_policy(out_dir, budget_usd, list_budget_usd)
         planned_tasks, has_gap = _build_planned_tasks(budget_usd, list_budget_usd)
 
+        def planned(t):
+            kind = "list" if t["tag"] == f"{list_prefix}_main" else (
+                "gap" if t["tag"] == f"{list_prefix}_gap" else "sample")
+            return plans.task(t, kind)
+
+        plan = dict(version=2, mode=mode, backend=list_backend, target_start=to_x_utc(window_start),
+                    effective_start=to_x_utc(effective_window_start), cutoff=to_x_utc(cutoff),
+                    tasks=[planned(t) for t in planned_tasks], skip_gap=bool(args.skip_gap))
+        roster = profile.get("roster_file")
+        if roster and not fx_roster_path and mode != "search-only":
+            try:
+                plan["roster_sha256"] = hashlib.sha256(Path(roster).read_bytes()).hexdigest()
+            except OSError:
+                plan["roster_sha256"] = None
+        if fx_roster_path:
+            plan["tasks"].insert(0, dict(tag=f"{list_prefix}_main", query=f"fx-hybrid:{fx_roster_path.name}",
+                                         kind="roster", start_time=plan["effective_start"], end_time=plan["cutoff"],
+                                         roster_sha256=fx_roster_sha256))
+        if args.skip_gap and has_gap and mode != "search-only":
+            plan["tasks"].append(dict(tag=f"{list_prefix}_gap", kind="gap_reuse", query=list_query,
+                                      start_time=to_x_utc(effective_gap_start), end_time=plan["effective_start"]))
+        if len(plan["tasks"]) != len({t["tag"] for t in plan["tasks"]}):
+            sys.exit("Duplicate task tag in fetch plan")
         ledger = CostLedger(out_dir / "cost_ledger.jsonl", window)
         cache = _without_fx_cache(maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local, profile=profile), fx)
         cache_updates: dict[str, dict[str, str]] = {}
@@ -3918,6 +3947,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 "profile": profile["name"],
                 "report_date": report_date,
                 "run_status": "expired_7d_window",
+                "coverage_detail": plans.assess(plan, [], {"unrecoverable_gap": unrecoverable_gap}),
                 "cutoff_bj": cutoff.isoformat(),
                 "coverage": {
                     "status": "expired_7d_window",
@@ -3929,6 +3959,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 },
                 "cost": ledger.summarize(),
             }
+            print(plans.describe(diag), file=sys.stderr)
             atomic_write_text(
                 out_dir / "last_failed_run.json",
                 json.dumps(diag, ensure_ascii=False, indent=2),
@@ -4201,11 +4232,13 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     "profile": profile["name"],
                     "report_date": report_date,
                     "run_status": "preflight_blocked",
+                    "coverage_detail": plans.assess(plan, [], {}),
                     "cutoff_bj": cutoff.isoformat(),
                     "error": f"fx_hybrid_proxy_config_error:{err_msg}",
                     "groups": [],
                     "cost": ledger.summarize(),
                 }
+                print(plans.describe(diag), file=sys.stderr)
                 atomic_write_text(
                     out_dir / "last_failed_run.json",
                     json.dumps(diag, ensure_ascii=False, indent=2),
@@ -4295,6 +4328,9 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                             "budget_usd": list_budget_usd,
                         }
                     )
+                plan["tasks"][1:1] = [plans.task(t, "fallback") for t in fb_tasks]
+                if len(plan["tasks"]) != len({t["tag"] for t in plan["tasks"]}):
+                    sys.exit("Duplicate fallback task tag")
                 planned_tasks = fb_tasks + planned_tasks
 
             # A pure free, explicitly author-disabled first run can still be merged.
@@ -4416,6 +4452,9 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 f"rate_limited={fx_res['rate_limited']}"
             )
 
+        if fx_paid_blocked:
+            plan["suppressed_fallback_handles"] = skipped_fallback_handles
+            plan["suppressed_author_mode"] = args.resolve_authors
         planned_results: list[dict[str, Any]] = []
         fatal_env_error: str | None = None
         uncertain_abort_error: str | None = None
@@ -4587,6 +4626,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 "profile": profile["name"],
                 "report_date": report_date,
                 "run_status": fail_kind,
+                "coverage_detail": plans.assess(plan, group_results, {"unrecoverable_gap": unrecoverable_gap}),
                 "fx_hybrid": fx_hybrid_summary,
                 "cutoff_bj": cutoff.isoformat(),
                 "groups": [
@@ -4595,6 +4635,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 ],
                 "cost": cost_summary,
             }
+            print(plans.describe(diag), file=sys.stderr)
             atomic_write_text(
                 out_dir / "last_failed_run.json",
                 json.dumps(diag, ensure_ascii=False, indent=2),
@@ -4691,7 +4732,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             run_status = "complete"
 
         run_id = (
-            dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+            "v2_" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             + f"_{os.getpid()}"
         )
         merged_json = json.dumps(merged, ensure_ascii=False, indent=2)
@@ -4744,6 +4785,13 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             "groups": list(stripped_groups),
             "cost": cost_summary,
         }
+
+        plans.attach(manifest, plan)
+        print(plans.describe(manifest))
+        if manifest["coverage_detail"]["plan_status"] == "failed":
+            manifest["run_status"] = manifest["coverage"]["status"] = "failed"
+            atomic_write_text(out_dir / "last_failed_run.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            sys.exit(1)
 
         # AI relevancy samples legitimately stop after one page. Only the main
         # list (and any fx-hybrid main-list fallback batches) is required to be
@@ -5860,7 +5908,8 @@ def cmd_merge(profile: dict[str, Any], args: argparse.Namespace) -> None:
         else:
             updated_ar = {"unresolved": merged_unresolved}
 
-        if incomplete_groups or unrecoverable_gap or unscanned_history or malformed_records > 0:
+        if (incomplete_groups or unrecoverable_gap or unscanned_history or malformed_records > 0
+                or manifest.get("run_status") == "partial"):
             run_status = "partial"
         elif len(merged) == 0:
             run_status = "empty"
@@ -5871,8 +5920,9 @@ def cmd_merge(profile: dict[str, Any], args: argparse.Namespace) -> None:
         cost_summary = ledger.summarize()
 
         updated_ar.update(_author_counts(ledger))
+        merge_prefix = "m_v2_" if "collection_plan" in manifest else "m_"
         merge_run_id = (
-            f"m_{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}_{os.getpid()}"
+            f"{merge_prefix}{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}_{os.getpid()}"
         )
         merged_json = json.dumps(merged, ensure_ascii=False, indent=2)
         tweets_sha256 = hashlib.sha256(merged_json.encode("utf-8")).hexdigest()
@@ -5912,6 +5962,13 @@ def cmd_merge(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 "cost": cost_summary,
             }
         )
+
+        if "collection_plan" in manifest:
+            new_manifest["coverage_detail"] = plans.assess(
+                manifest["collection_plan"], validated_fetch_groups, prev_cov,
+                new_manifest["groups"][len(validated_fetch_groups):])
+            plans.verify(out_dir, new_manifest, pending_merge=True)
+        print(plans.describe(new_manifest))
 
         # P2-1: Preserve prior legacy snapshot's manifest before replacing manifest.json
         preserve_prior_snapshot_manifest(out_dir)
@@ -6529,6 +6586,7 @@ def cmd_summary(
                         raise ValueError("sibling manifest must be a JSON object")
                 except Exception as exc:
                     sys.exit(f"Corrupt sibling manifest {sibling_manifest}: {exc}")
+                plans.verify(merged_path.parent.parent, loaded_m)
                 manifest = loaded_m
                 if "tweets_sha256" in loaded_m:
                     sha_val = loaded_m.get("tweets_sha256")
@@ -6536,6 +6594,8 @@ def cmd_summary(
                         sys.exit(f"Corrupt sibling manifest {sibling_manifest}: invalid tweets_sha256")
                     expected_sha256 = sha_val
             else:
+                if merged_path.name.startswith(("v2_", "m_v2_")):
+                    sys.exit("Missing versioned v2 snapshot manifest")
                 print(
                     f"[INFO] Historical snapshot {merged_path.name} has no sibling _manifest.json; "
                     f"rendering tweets without current-run metadata",
@@ -6562,7 +6622,9 @@ def cmd_summary(
     if manifest is not None:
         st = manifest.get("run_status")
         cov = manifest.get("coverage") or {}
-        if st and st != "complete":
+        if not args.digest:
+            print(plans.describe(manifest))
+        if st and st not in ("complete", "empty"):
             inc = cov.get("incomplete_groups") or []
             unsc = cov.get("unscanned_history") or []
             unrec = cov.get("unrecoverable_gap")
@@ -6767,7 +6829,7 @@ def cmd_summary(
             m_mode = manifest.get("mode") or "unknown"
             omitted_list = list(cov.get("omitted_sources") or [])
             if (
-                m_mode in ("list-only", "bot-only")
+                "collection_plan" not in manifest and m_mode in ("list-only", "bot-only")
                 and profile.get("search_groups")
                 and not any("active_search_groups_skipped" in str(x) for x in omitted_list)
             ):
@@ -6790,6 +6852,7 @@ def cmd_summary(
                 f"malformed_records={cov.get('malformed_records', 0)} | "
                 f"unrecoverable_gap={bool(cov.get('unrecoverable_gap'))}"
             )
+            lines.append(plans.describe(manifest))
             fx_roster_warn = _fx_hybrid_roster_warning(manifest)
             if fx_roster_warn:
                 lines.append(f"Roster warning: {fx_roster_warn}")
@@ -7202,7 +7265,8 @@ def cmd_collect(profile: dict[str, Any], args: argparse.Namespace) -> None:
     print(f"Snapshot SHA256      : {active_manifest.get('tweets_sha256')}")
     print(f"App                  : {active_manifest.get('app') or 'default'}")
     print(f"Run status           : {run_status}")
-    if run_status and run_status != "complete":
+    print(plans.describe(active_manifest))
+    if run_status and run_status not in ("complete", "empty"):
         print(
             f"Coverage warning     : partial snapshot (incomplete_groups={cov.get('incomplete_groups', [])}, "
             f"unrecoverable_gap={bool(cov.get('unrecoverable_gap'))}); disclose gaps in brief"
