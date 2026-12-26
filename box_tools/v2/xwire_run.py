@@ -250,12 +250,13 @@ class Evidence:
 
     def task(self, tag, chains, bounds, query, order, kind="exhaustive"):
         counts = tag.startswith("counts_")
-        errors, ids, buckets, pages, missing = set(), set(), {}, [], []
+        task_errors, ids, buckets, pages, missing = set(), set(), {}, [], []
         cursor = bounds[0]
         ok = tail = unknown = False
         explicit_empty_pages = 0
         non_empty_raw_pages = 0
         for key, chain in sorted(chains.items()):
+            errors = set()
             if tag != "by_ids":
                 a, b = key
                 require(bounds[0] <= a < b <= bounds[1], "slice outside target")
@@ -389,6 +390,11 @@ class Evidence:
                 errors.add("tail")
             if kind == "sample" and (len(chain) > 1 or len(chains) > 1):
                 errors.add("extra_screen")
+            # A hole between slices must not mask a failed chain in a different slice.
+            if tag != "by_ids" and errors - {"slice_gap", "adjusted_range"}:
+                missing.append(span(a, b))
+            task_errors.update(errors)
+        errors = task_errors
         if not chains:
             errors.add("missing")
         elif not counts and not ok and not (explicit_empty_pages and not non_empty_raw_pages):
@@ -396,6 +402,7 @@ class Evidence:
         if tag != "by_ids" and cursor < bounds[1]:
             missing.append(span(cursor, bounds[1]))
             errors.add("slice_gap")
+        missing = [span(a, b) for a, b in _normalize_intervals(missing)]
         explicit_empty = (
             not counts
             and bool(chains)

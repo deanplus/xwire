@@ -698,6 +698,9 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         ], ok=False)
 
         bad_cases = [
+            lambda d: d["audit"]["parent_identity"].update(parent_sequence=0, parent_run_id="phantom"),
+            lambda d: d["audit"]["choices"].update(by_ids=["99"]),
+            lambda d: d["coverage_detail"]["tasks"][0].update(tail=True),
             lambda d: d["audit"]["pages"][0].update(path="gap/wrong_p1.json"),
             lambda d: d["audit"]["pages"][0].update(effective=[None, None]),
             lambda d: d["groups"][0].update(count=True),

@@ -426,12 +426,19 @@ def _check_tasks(doc, pages, start, end, prev):
         require(sources, "tweet without current source")
         for tag in sources:
             ids[tag].add(tid)
+    requested = doc["audit"]["choices"].get("by_ids", [])
+    require(isinstance(requested, list) and all(match(ID, tid) for tid in requested)
+            and len(set(requested)) == len(requested) and bool(requested) == ("by_ids" in tasks),
+            "invalid by_ids selection")
     for tag, task in tasks.items():
         ps = [p for p in pages if p["task"] == tag]
         require(task["pages"] == len(ps) and (ps or not task["met"])
                 and set(task["ids"]) == ids[tag] and len(ids[tag]) <= sum(p["valid"] for p in ps),
                 "task pages or source IDs mismatch")
         if tag == "by_ids":
+            missing_ids = sorted(set(requested) - ids[tag])
+            require(ids[tag] <= set(requested) and task.get("missing_ids") == missing_ids
+                    and bool(missing_ids) == ("missing_ids" in task["reasons"]), "ID reconciliation mismatch")
             require(all(re.fullmatch(r"by_ids/[A-Za-z0-9_-]+_p" + str(p["page"]) + r"\.json", p["path"])
                         for p in ps), "invalid ID page path")
         else:
@@ -457,6 +464,11 @@ def _check_tasks(doc, pages, start, end, prev):
                         unknown = True
                     else:
                         require(_instant(value) == edge or not task["met"], "echo mismatch")
+            tails = [bounds for bounds, chain in ranges.items() if max(chain, key=lambda p: p["page"])["next"]]
+            require(task["tail"] == bool(tails), "task tail mismatch")
+            if tails and task["kind"] == "exhaustive":
+                require(not task["met"] and not _subtract_ranges(tails, _normalize_intervals(task["uncovered"])),
+                        "unfinished pagination omitted from gaps")
             if tag.startswith("counts_"):
                 count_slices[tag] = ranges
             require(task["effective_unknown"] == unknown, "time echo status mismatch")
@@ -470,8 +482,10 @@ def _check_tasks(doc, pages, start, end, prev):
                     cursor = b
                 require(cursor == target[1], "missing slice")
         if not tag.startswith("counts_"):
+            # A valid empty lookup still leaves every requested ID unresolved.
+            empty_ok = task["met"] or (tag == "by_ids" and task["reasons"] == ["missing_ids"])
             require(type(task.get("explicit_empty")) is bool
-                    and (not task["explicit_empty"] or (ps and task["met"] and all(p["raw"] == 0 for p in ps)))
+                    and (not task["explicit_empty"] or (ps and empty_ok and all(p["raw"] == 0 for p in ps)))
                     and (not task["valid_content"] or task["explicit_empty"] or task["ids"]),
                     "invalid task content")
     if doc["profile"] == "ai":
@@ -596,8 +610,12 @@ def _validate_v3(doc, *, profile=None, date=None, environment=None):
             require(_valid_date_str(parent_id.get("parent_report_date")) and parent_id["parent_report_date"] <= day
                     and parent_id["parent_sequence"] > 0 and match(RUN_ID, parent_id.get("parent_run_id")),
                     "invalid confirmed parent")
+            age = (dt.date.fromisoformat(day) - dt.date.fromisoformat(parent_id["parent_report_date"])).days
+            require(parent_id["summary_only"] == (age >= RETENTION_DAYS_BJ), "wrong parent retention mode")
         if parent_id["revision"] == 0:
-            require(previous_token in ("first", "unknown") and prev_dt is None and parent_id["parent_sequence"] == 0,
+            require(previous_token in ("first", "unknown") and prev_dt is None and parent_id["parent_sequence"] == 0
+                    and not parent_id["summary_only"] and parent_id.get("parent_run_id") is None
+                    and parent_id.get("parent_report_date") is None and parent_id.get("parent_effective_cutoff") is None,
                     "initial parent_identity mismatch")
         else:
             p_eff = parent_id.get("parent_effective_cutoff")

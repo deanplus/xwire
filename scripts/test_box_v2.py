@@ -206,6 +206,30 @@ class V2Box(unittest.TestCase):
         self.assertEqual(result.returncode == 0, ok, result.stderr + result.stdout[:300])
         return json.loads(result.stdout) if result.stdout else None
 
+    def test_empty_registered_ids_seal_as_partial(self):
+        self.setup_box()
+        self.page("list", [])
+        self.page("site/main_search", [])
+        write(self.work / "tasks.json", dict(by_ids=["42"]))
+        self.invoke("preview")
+        write(self.work / "by_ids/b1_p1.json", dict(meta=dict(result_count=0), data=[]))
+        detail = self.invoke("preview")
+        self.assertEqual(detail["tasks"][-1]["missing_ids"], ["42"])
+        self.invoke("seal")
+        self.assertEqual(json.loads(self.out.read_bytes())["run_status"], "partial")
+        self.invoke("verify")
+
+    def test_slice_hole_does_not_hide_unfinished_page_chain(self):
+        self.setup_box()
+        a, b = START + dt.timedelta(hours=8), START + dt.timedelta(hours=16)
+        self.page("list", [tweet(1, START)], START, a, next_token="more")
+        self.page("list", [], b, END)
+        self.page("site/main_search", [])
+        detail = self.invoke("preview")
+        self.assertEqual([g["interval"] for g in detail["active_gaps"]],
+                         [[START.isoformat(), b.isoformat()]])
+        self.invoke("seal")
+
     def test_controls_and_tampering(self):
         self.setup_box()
         self.invoke("preview", False)
