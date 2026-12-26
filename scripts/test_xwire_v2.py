@@ -109,9 +109,32 @@ class V2Safety(unittest.TestCase):
                 self.assertEqual(daily.collect_authors_from_local_packs(profile=cfg), {})
         brief = root / "test.md"
         brief.write_text("https://x.com/alice/status/1")
-        for conflict in (dict(row, username="bob"), dict(row, author_id="7")):
-            target.write_text(json.dumps([row, conflict]))
+        for conflict in (
+            [row, dict(row, username="bob")],
+            [row, dict(row, author_id="7")],
+            [row, dict(row, id="9", username="bob")],
+            {"includes": {"users": [{"id": "2", "username": "bob"}]},
+             "data": [{"id": "1", "text": "text", "author": {"id": "2", "username": "alice"}}]},
+        ):
+            target.write_text(json.dumps(conflict))
             proc = subprocess.run([sys.executable, str(ROOT / "box_tools/check_authors.py"),
                                    str(brief), str(target)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)
             self.assertTrue(json.loads(proc.stdout)["mismatches"])
+
+        # Non-string fields in v2 bundle must raise ValueError (not TypeError).
+        for bad_doc in (
+            dict(doc, audit=dict(doc["audit"], run_id=123)),
+            dict(doc, tweets=[dict(row, id=123)]),
+        ):
+            with self.assertRaises(ValueError):
+                bundle.validate(bad_doc)
+
+        # Unnamed profile dict must still load legacy packs without profile mismatch.
+        legacy_dir = root / "legacy_unnamed"
+        legacy_dir.mkdir()
+        (legacy_dir / "2026-12-26.json").write_text(json.dumps({"profile": "ai", "tweets": [row]}))
+        self.assertEqual(
+            set(daily.collect_authors_from_local_packs(profile={"grok_pack_dir": legacy_dir})),
+            {"2"},
+        )

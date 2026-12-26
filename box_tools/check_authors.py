@@ -251,7 +251,7 @@ def _collect_tweet_handles_pass2(
         if isinstance(fx_author, dict):
             _add_handle(tid, fx_author.get("username"))
             _add_handle(tid, fx_author.get("screen_name"))
-        aid = str(tw.get("author_id") or "")
+        aid = str(tw.get("author_id") or (author_obj.get("id") if isinstance(author_obj, dict) else "") or "")
         if aid and aid in users:
             _add_handle(tid, users[aid])
 
@@ -345,6 +345,27 @@ def main(argv: list[str] | None = None) -> None:
     users: dict[str, str] = {}
     for obj in objs:
         _collect_users_pass1(obj, users)
+        for row in _iter_fetched_tweets(obj):
+            author = row.get("author")
+            top_aid = str(row.get("author_id") or "")
+            emb_aid = str(author.get("id") or "") if isinstance(author, dict) else ""
+            if top_aid and emb_aid and top_aid != emb_aid:
+                continue
+            aid = top_aid or emb_aid
+            if not aid:
+                continue
+            fx_author = row.get("fx_author")
+            raw_handles = [row.get("username")]
+            if isinstance(author, dict):
+                raw_handles.extend((author.get("username"), author.get("screen_name")))
+            if isinstance(fx_author, dict):
+                raw_handles.extend((fx_author.get("username"), fx_author.get("screen_name")))
+            for raw_h in raw_handles:
+                if not isinstance(raw_h, str):
+                    continue
+                clean = raw_h.strip().lstrip("@").lower()
+                if clean and clean != "i":
+                    users[aid] = clean if users.get(aid, clean) == clean else "!conflict"
 
     id_to_handles: dict[str, set[str]] = {}
     author_ids: dict[str, str] = {}

@@ -1935,7 +1935,8 @@ def _seed_pack(path, *, profile=None, auto=True):
         xwire_bundle.validate(obj, profile=profile, date=path.stem if auto else None)
         return {"tweets": obj["tweets"]}
     if auto and isinstance(obj, dict):
-        if (obj.get("profile", profile) != profile or obj.get("report_date", path.stem) != path.stem
+        if ((profile is not None and obj.get("profile", profile) != profile)
+                or obj.get("report_date", path.stem) != path.stem
                 or obj.get("run_status", "partial") not in ("partial", "complete", "empty")):
             raise ValueError("legacy pack identity/status mismatch")
     return obj
@@ -2032,7 +2033,7 @@ def collect_authors_from_local_packs(
                 for p in sorted(new_d.glob("*.json")):
                     batch_names.add(p.name)
                     try:
-                        obj = _seed_pack(p, profile=pname)
+                        obj = _seed_pack(p, profile=pname or None)
                     except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
                         print(f"[WARN] Ignoring author pack {p.name}: {exc}", file=sys.stderr)
                         continue
@@ -2053,7 +2054,7 @@ def collect_authors_from_local_packs(
             if p.name in new_batch_names:
                 continue
             try:
-                obj = _seed_pack(p, profile=pname)
+                obj = _seed_pack(p, profile=pname or None)
             except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
                 print(f"[WARN] Ignoring legacy author pack {p.name}: {exc}", file=sys.stderr)
                 continue

@@ -12,11 +12,16 @@ MARKERS = {"bundle_version", "verification", "audit", "evidence_tweets", "covera
 HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
 ID = re.compile(r"[0-9]{1,20}")
 HASH = re.compile(r"[0-9a-f]{64}")
+RUN_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 
 
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def match(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def loads(raw):
@@ -55,7 +60,7 @@ def check_receipt(doc):
     require(receipt.get("body_sha256") == digest({k: v for k, v in doc.items() if k != "verification"}),
             "body integrity")
     require(receipt.get("citations_verified") is True and receipt.get("checker_version") == "xwire-2"
-            and HASH.fullmatch(receipt.get("brief_sha256", "")), "invalid verification")
+            and match(HASH, receipt.get("brief_sha256")), "invalid verification")
     unique, total = receipt.get("unique_status_ids"), receipt.get("total_status_links")
     require(type(total) is int and type(unique) is int and 0 <= unique <= total and bool(unique) == bool(total),
             "invalid citation counts")
@@ -83,8 +88,8 @@ def validate(doc, *, profile=None, date=None):
             and detail.get("version") == 2 and isinstance(detail.get("tasks"), list) and detail["tasks"]
             and (status == "partial" or (detail["plan_status"] == "met" and not cov["incomplete_groups"])),
             "bad task status")
-    require(isinstance(audit, dict) and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", audit.get("run_id", ""))
-            and HASH.fullmatch(audit.get("contract_sha256", "")) and isinstance(audit.get("pages"), list)
+    require(isinstance(audit, dict) and match(RUN_ID, audit.get("run_id"))
+            and match(HASH, audit.get("contract_sha256")) and isinstance(audit.get("pages"), list)
             and audit["pages"], "missing audit")
     check_receipt(doc)
     seen, users = set(), {}
@@ -92,8 +97,8 @@ def validate(doc, *, profile=None, date=None):
         rows = doc.get(field)
         require(isinstance(rows, list), "missing tweet array")
         for row in rows:
-            require(isinstance(row, dict) and ID.fullmatch(row.get("id", "")) and row["id"] not in seen
-                    and ID.fullmatch(row.get("author_id", "")) and HANDLE.fullmatch(row.get("username", ""))
+            require(isinstance(row, dict) and match(ID, row.get("id")) and row["id"] not in seen
+                    and match(ID, row.get("author_id")) and match(HANDLE, row.get("username"))
                     and row["username"].lower() != "i" and isinstance(row.get("text"), str) and row["text"].strip()
                     and isinstance(row.get("sources"), list) and row["sources"]
                     and all(isinstance(s, str) and s.strip() for s in row["sources"])
