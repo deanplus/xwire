@@ -387,7 +387,9 @@ def render_profile(
     xwire_repo_display = _display_host_path(str(proj))
     grok_pack_dir_display = _display_host_path(str(validated_profile["paths"]["grok_pack_dir"])).rstrip("/")
 
-    core_runbook_text = runbook_bytes.decode("utf-8")
+    release_source = (f"releases/{profile_name}/{release_id_display}/，禁用旧生产构建" if contract else
+                      f"build/{prompt_build_filename} 和 build/manifest-{profile_name}.json")
+    core_runbook_text = runbook_bytes.decode("utf-8").replace("{{release_source_note}}", release_source)
     core_runbook_text = (
         core_runbook_text.replace("{{profile}}", profile_name)
         .replace("{{reports_subdir}}", paths["reports_subdir"])
@@ -567,6 +569,14 @@ def render_profile(
     }
 
 
+def sync_directory(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def publish_release(
     validated_profile: dict[str, Any],
     *,
@@ -599,6 +609,8 @@ def publish_release(
             raise RenderError("Non-deterministic manifest render detected during publish_release")
         manifest_doc = r1["manifest"]
 
+        if manifest_doc["bootstrap"]["sha256"] != bootstrap_sha:
+            raise RenderError("Bootstrap changed during publication")
         # Map every Box target path to its authoritative source bytes
         target_bytes: dict[str, bytes] = {
             manifest_doc["manifest_box_target_path"]: manifest_bytes,
@@ -623,23 +635,26 @@ def publish_release(
 
         out_root = release_out_dir.resolve()
         out_root.mkdir(parents=True, exist_ok=True)
-        stage_dir = out_root / "releases" / release_id
-        if stage_dir.exists():
-            # Verify existing frozen release matches byte-for-byte; never silently overwrite drifted release
-            for target_path, raw in target_bytes.items():
-                rel = Path(target_path).relative_to(release_dir_p)
-                existing_file = stage_dir / rel
-                if not existing_file.is_file() or existing_file.read_bytes() != raw:
-                    raise RenderError(
-                        f"Frozen release {release_id} already exists with different content at {rel}"
-                    )
-        else:
-            stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_dir = out_root / "releases" / profile_name / release_id
+        if stage_dir.resolve() != stage_dir:
+            raise RenderError("Symlink in frozen release path")
+        if not stage_dir.exists():
+            stage_dir.mkdir(parents=True, exist_ok=False)
             for target_path, raw in sorted(target_bytes.items()):
                 rel = Path(target_path).relative_to(release_dir_p)
                 dst = stage_dir / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 atomic_write_text(dst, raw.decode("utf-8"))
+
+        expected_files = {stage_dir / Path(t).relative_to(release_dir_p) for t in target_bytes}
+        for item in stage_dir.rglob("*"):
+            if item.is_symlink() or (item not in expected_files and not (
+                    item.is_dir() and any(item in f.parents for f in expected_files))):
+                raise RenderError("Unexpected frozen release entry")
+        for target, raw in target_bytes.items():
+            frozen = stage_dir / Path(target).relative_to(release_dir_p)
+            if not frozen.is_file() or frozen.read_bytes() != raw:
+                raise RenderError(f"Frozen release {release_id} missing or changed at {frozen.name}")
 
         bootstrap_out = out_root / "bootstrap.py"
         atomic_write_text(bootstrap_out, bootstrap_bytes.decode("utf-8"))
@@ -658,6 +673,7 @@ def publish_release(
             "profile": profile_name,
             "environment": contract["environment"],
             "authorized_state": "shadow_only",
+            "machine_id": validated_profile["grok_box"]["mac_machine_id"],
             "release_id": release_id,
             "box_workdir": contract["workdir"],
             "release_dir": release_dir_str,
@@ -668,8 +684,13 @@ def publish_release(
             "roster_sha256": manifest_doc["roster"]["sha256"],
             "files": files_map,
         }
+        # Persist the frozen directory tree before exposing its index.
+        directories = {p for f in expected_files for p in f.parents if p.is_relative_to(out_root)}
+        for directory in sorted(directories, key=lambda d: len(d.parts), reverse=True):
+            sync_directory(directory)
         index_path = out_root / f"release-index-{profile_name}.json"
         atomic_write_text(index_path, json.dumps(index_doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+        sync_directory(out_root)
         return {
             "profile": profile_name,
             "release_id": release_id,

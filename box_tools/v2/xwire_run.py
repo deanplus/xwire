@@ -56,6 +56,10 @@ def guard(old, new):
 def choices(work, c, previous):
     path = work / "tasks.json"
     d = loads(path.read_bytes()) if path.exists() else {}
+    return validate_choices(d, c, previous)
+
+
+def validate_choices(d, c, previous):
     fields = {"hotspots", "reason", "extra", "by_ids", "selected", "omitted", "adjustments"}
     require(isinstance(d, dict) and set(d) <= fields, "invalid tasks")
     prior = previous["choices"] if previous else {}
@@ -390,6 +394,17 @@ def carry(previous, tasks, end, unknown_history):
     return list({digest(r): r for r in history}.values())
 
 
+def require_registered(c, tag, frozen):
+    if tag in {g["id"] for g in c["groups"] if g["when"] == "list_gap"}:
+        require(tag in frozen.get("selected", []), "preview conditional selection first")
+    if tag.startswith("hot_"):
+        require(tag in frozen.get("hotspots", {}), "preview hotspot selection first")
+    if tag.endswith("_extra"):
+        require(tag[:-6] in frozen.get("extra", []), "preview additional screen first")
+    if tag == "by_ids":
+        require(bool(frozen.get("by_ids")), "preview ID selection first")
+
+
 def evaluate(args, work, manifest, lib, last, previous):
     c = manifest["collection_contract"]
     start, end = instant(args.start), instant(args.end)
@@ -406,14 +421,7 @@ def evaluate(args, work, manifest, lib, last, previous):
     frozen = previous["choices"] if previous else {}
     frozen_by_ids = frozen.get("by_ids", [])
     for tag in files:
-        if tag in {g["id"] for g in c["groups"] if g["when"] == "list_gap"}:
-            require(tag in frozen.get("selected", []), "preview conditional selection first")
-        if tag.startswith("hot_"):
-            require(tag in frozen.get("hotspots", {}), "preview hotspot selection first")
-        if tag.endswith("_extra"):
-            require(tag[:-6] in frozen.get("extra", []), "preview additional screen first")
-        if tag == "by_ids":
-            require(bool(frozen_by_ids), "preview ID selection first")
+        require_registered(c, tag, frozen)
     ev = Evidence(lib, c, choices_doc, frozen_by_ids)
     tasks = []
     def collect(tag, bounds, query, order, kind="exhaustive"):

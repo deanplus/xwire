@@ -164,6 +164,17 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
                 self.assertEqual(pf_cmd.returncode, 0, pf_cmd.stderr + pf_cmd.stdout)
                 self.assertTrue(json.loads(pf_cmd.stdout)["ok"])
 
+    def test_shared_publish_directory(self):
+        base, _, published, cfg, first = self._setup_published_box()
+        crypto = config.load_profile(profile_file=_write_json(
+            base / "crypto.yaml", _make_profile(base / "crypto", layout="crypto")))
+        second = render_prompt.publish_release(crypto, release_out_dir=published)
+        self.assertNotEqual(first["release_stage_dir"], second["release_stage_dir"])
+        self.assertEqual(render_prompt.publish_release(cfg, release_out_dir=published)["index"], first["index"])
+        (Path(first["release_stage_dir"]) / "extra.py").touch()
+        with self.assertRaises(render_prompt.RenderError):
+            render_prompt.publish_release(cfg, release_out_dir=published)
+
     def test_bootstrap_isolation_pin_shadow_pyc_drift_offline_and_index_race(self):
         base, bwd, pdir, cfg, pub = self._setup_published_box(layout="ai")
         b_args = [
@@ -175,6 +186,12 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
             "--staging-dir", pub["release_stage_dir"],
             "--expected-bootstrap-sha256", pub["bootstrap_sha256"],
         ]
+
+        wrong_machine = list(b_args)
+        wrong_machine[1] = "wrong"
+        mismatch = self._run_pinned_bootstrap(Path(pub["bootstrap_path"]), pub["bootstrap_sha256"], wrong_machine)
+        self.assertIn("machine mismatch", mismatch.stderr)
+        self.assertFalse((bwd / "control/trusted.json").exists())
 
         # 1) Launching bootstrap without -I -B must fail closed
         non_iso = subprocess.run([sys.executable, pub["bootstrap_path"], *b_args], capture_output=True, text=True)
@@ -341,13 +358,13 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
         info = json.loads(res.stdout)
         manifest_path = Path(info["manifest_path"])
-        entry = bwd / "releases" / "r1" / "scripts" / "process_x_pages.py"
         profile = cfg["profile"]
 
         def run_cli(action: str, extra: list[str], *, ok: bool = True):
-            cmd = [sys.executable, "-I", "-B", str(entry), action, "--manifest", str(manifest_path),
-                   "--profile", profile, *extra]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = self._run_pinned_bootstrap(Path(pub["bootstrap_path"]), pub["bootstrap_sha256"], [
+                "--machine-id", cfg["grok_box"]["mac_machine_id"], "--profile", profile,
+                "--box-workdir", str(bwd), "--offline", "--expected-bootstrap-sha256", pub["bootstrap_sha256"],
+                "--exec-process", action, "--manifest", str(manifest_path), "--profile", profile, *extra])
             self.assertEqual(proc.returncode == 0, ok, proc.stderr + proc.stdout)
             return json.loads(proc.stdout) if (ok and proc.stdout.strip()) else proc.stderr
 
@@ -365,6 +382,9 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         self.assertEqual(staged["relpath"], rel_list)
         # Re-staging same page path must fail (exclusive install)
         run_cli("stage-page", ["--run-id", "run_ok_1", "--relpath", rel_list, "--source", str(src_list)], ok=False)
+
+        run_cli("stage-page", ["--run-id", "run_ok_1", "--relpath", "by_ids/b_p1.json",
+                               "--source", str(src_list)], ok=False)
 
         # 2) Lock contention on stable control/profile.lock: fails immediately, never deletes or replaces lock
         lock_path = bwd / "control" / "profile.lock"
@@ -403,7 +423,7 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
 
         with mock.patch.object(fcntl, "flock", side_effect=OSError(errno.EBUSY, "Device or resource busy")):
             with self.assertRaises(ValueError) as cm_ebusy:
-                pmod._acquire_profile_lock(bwd)
+                bmod.StableProfileLock(bwd).acquire()
             self.assertIn("EBUSY", str(cm_ebusy.exception))
             self.assertEqual(os.lstat(lock_path).st_ino, lock_ino_before)
 
@@ -431,6 +451,41 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         err_dirty = run_cli("preview", ["--run-id", "run_legacy_dirty", "--start", START.isoformat(),
                                         "--end", END.isoformat(), "--prev-cutoff", "first"], ok=False)
         self.assertIn("legacy or stray control file", err_dirty)
+
+        # Abrupt death after each publish syscall, before the parent directory fsync.
+        crash = """
+import os, runpy, sys
+target, script = sys.argv[1:3]
+sys.argv = sys.argv[2:]
+def stop_after(fn):
+    def wrapped(src, dst, *a, **kw):
+        result = fn(src, dst, *a, **kw)
+        if os.path.basename(dst) == target:
+            os._exit(71)
+        return result
+    return wrapped
+os.replace, os.link = stop_after(os.replace), stop_after(os.link)
+runpy.run_path(script, run_name='__main__')
+"""
+        for i, target in enumerate(("baseline.json", "summary.json", "digest.md", "snapshot.json",
+                                    ".committing", "current.json")):
+            rid = f"abrupt_{i}"
+            run_cli("init-run", ["--run-id", rid])
+            run_cli("stage-page", ["--run-id", rid, "--relpath", rel_list, "--source", str(src_list)])
+            opts = ["--run-id", rid, "--start", START.isoformat(), "--end", END.isoformat(),
+                    "--prev-cutoff", "first"]
+            if i:
+                run_cli("preview", opts)
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", crash, target, str(BOOTSTRAP),
+                                     "--machine-id", cfg["grok_box"]["mac_machine_id"], "--profile", profile,
+                                     "--box-workdir", str(bwd), "--offline", "--expected-bootstrap-sha256",
+                                     pub["bootstrap_sha256"], "--exec-process", "preview", "--manifest",
+                                     str(manifest_path), "--profile", profile, *opts], capture_output=True)
+            self.assertEqual(result.returncode, 71, result.stderr)
+            if target in ("baseline.json", "current.json"):
+                run_cli("preview", opts, ok=False)
+            else:
+                self.assertEqual(run_cli("preview", opts)["generation"], 3)
 
         # 5) Successful gen-1 -> simulated gen-2 crash leaving partial gen_0002 -> current.json stays intact on gen_0001
         #    -> next preview recovers cleanly using intact gen_0001 and commits gen_0003 with immutable baseline!
@@ -481,6 +536,19 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         run_cli("stage-page", ["--run-id", "run_corrupt_ptr", "--relpath", rel_list, "--source", str(src_list)])
         pc = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(), "--end", END.isoformat(),
                                  "--prev-cutoff", END.isoformat()])
+        pointer = Path(pc["current_path"])
+        saved = json.loads(pointer.read_bytes())
+        opts = ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(), "--end", END.isoformat(),
+                "--prev-cutoff", END.isoformat()]
+        for change in (dict(generation=7), dict(parent_identity={}), dict(choices={"by_ids": ["99"]}),
+                       dict(body_digest="0"*64), dict(pages={"list/fake": "0"*64})):
+            _write_json(pointer, {**saved, **change})
+            run_cli("preview", opts, ok=False)
+        _write_json(pointer, saved)
+        pending = Path(pc["state_dir"]) / "gen_0001/.committing"
+        pending.touch()
+        self.assertIn("uncertain current commit", run_cli("preview", opts, ok=False))
+        pending.unlink()
         # Relax baseline mode to 0600 -> must fail closed!
         os.chmod(pc["baseline_path"], 0o600)
         err_mode = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(),
@@ -492,6 +560,10 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         err_ptr = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(),
                                       "--end", END.isoformat(), "--prev-cutoff", END.isoformat()], ok=False)
         self.assertTrue(bool(err_ptr))
+        # Simulate loss of a previously initialized lock, never replace it.
+        lock_path.rename(base / "lost.lock")
+        run_cli("init-run", [], ok=False)
+        self.assertFalse(lock_path.exists())
 
 
 if __name__ == "__main__":

@@ -99,6 +99,7 @@ def _check_no_symlinks_abs(path: Path) -> None:
 
 
 def _check_no_symlinks_under(path: Path, root: Path) -> Path:
+    _check_no_symlinks_abs(root)
     root_resolved = root.resolve()
     rel = path.relative_to(root)
     cur = root_resolved
@@ -201,11 +202,7 @@ def ensure_private_dir(path: Path, *, mode: int = 0o700) -> None:
         st = os.lstat(path)
         require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode), f"not a directory: {path}")
         require(st.st_uid == os.geteuid(), f"directory owned by uid={st.st_uid}, expected {os.geteuid()}: {path}")
-        if stat.S_IMODE(st.st_mode) != mode:
-            os.chmod(path, mode)
-            st2 = os.lstat(path)
-            require(stat.S_IMODE(st2.st_mode) == mode,
-                    f"chmod {oct(mode)} did not stick on {path}: {oct(st2.st_mode)}")
+        require(stat.S_IMODE(st.st_mode) == mode, f"unsafe private directory permissions: {path}")
     else:
         path.mkdir(parents=True, mode=mode)
         os.chmod(path, mode)
@@ -218,6 +215,8 @@ def ensure_private_dir(path: Path, *, mode: int = 0o700) -> None:
 def probe_storage_capabilities(box_workdir: Path, *, min_free_bytes: int = MIN_FREE_BYTES) -> dict[str, object]:
     """Verify Box storage root meets ext4-like POSIX durability, permission, and capacity invariants."""
     raw_str = str(box_workdir)
+    require(box_workdir.is_absolute() and ".." not in box_workdir.parts and box_workdir != Path("/"),
+            "unsafe workdir")
     require(raw_str != "/cursor/stores" and not raw_str.startswith("/cursor/stores/"),
             "unsupported fuse.agent-store workdir")
     ensure_private_dir(box_workdir, mode=0o700)
@@ -300,7 +299,9 @@ class StableProfileLock:
             st = os.lstat(self.lock_path)
             require(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode), "unsafe profile.lock")
             require(st.st_uid == os.geteuid(), "profile.lock wrong owner")
-        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
+        initialized = os.path.lexists(self.control_dir / "trusted.json") or (self.control_dir.parent / "releases").exists()
+        flags = os.O_RDWR | O_NOFOLLOW | (0 if initialized else os.O_CREAT)
+        fd = os.open(str(self.lock_path), flags, 0o600)
         try:
             st = os.fstat(fd)
             require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid(), "unsafe profile.lock fd")
@@ -310,6 +311,19 @@ class StableProfileLock:
                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EBUSY):
                     raise ValueError(f"profile lock busy ({errno.errorcode.get(exc.errno, exc.errno)})") from exc
                 raise ValueError(f"profile lock failed ({exc})") from exc
+            require(os.path.samestat(st, os.lstat(self.lock_path)), "profile.lock changed")
+            fsync_dir(self.control_dir)
+            # A second independent open must be excluded even within this process.
+            other = os.open(str(self.lock_path), os.O_RDWR | O_NOFOLLOW)
+            try:
+                try:
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    require(exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK), "ambiguous lock result")
+                else:
+                    raise ValueError("profile lock does not exclude another holder")
+            finally:
+                os.close(other)
         except Exception:
             os.close(fd)
             raise
@@ -376,6 +390,12 @@ def _expected_release_entries(manifest: dict[str, object], box_workdir: str, rel
             and c.get("mode") == c.get("environment") and c.get("connector") == "free_x_mcp",
             "invalid contract identity")
     require(c.get("workdir") == box_workdir and c.get("release_dir") == release_dir, "contract path mismatch")
+    require(manifest.get("environment") == c["environment"]
+            and manifest.get("release_id") == c.get("release_id") == Path(release_dir).name
+            and c.get("control_dir") == f"{box_workdir}/control"
+            and c.get("lock_path") == f"{box_workdir}/control/profile.lock"
+            and manifest["bootstrap"]["protocol_version"] == c.get("bootstrap_protocol_version")
+            == BOOTSTRAP_PROTOCOL_VERSION, "release identity mismatch")
     require(manifest.get("contract_sha256") == digest(c), "contract_sha256 mismatch")
     manifest_target = manifest.get("manifest_box_target_path")
     require(manifest_target == f"{release_dir}/manifest-{profile}.json", "manifest_box_target_path mismatch")
@@ -428,6 +448,7 @@ def _scan_dir_strict_no_extras(release_dir: Path, expected_relpaths: set[str]) -
                 require(st.st_uid == os.geteuid(), f"wrong owner in release_dir: {prefix}{name}")
                 rel = f"{prefix}{name}"
                 if stat.S_ISDIR(st.st_mode):
+                    require(any(p.startswith(rel + "/") for p in expected_relpaths), "unexpected directory")
                     sub_fd = os.open(name, os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW, dir_fd=cur_fd)
                     try:
                         _walk(sub_fd, rel + "/")
@@ -471,6 +492,9 @@ def verify_installed_release(
     release_dir = box_workdir / "releases" / release_id
     require(release_dir.exists() and not release_dir.is_symlink(), f"release_dir missing: {release_dir}")
     manifest_rel = f"manifest-{profile}.json"
+    _check_no_symlinks_abs(release_dir)
+    require(stat.S_IMODE(os.lstat(release_dir / "trusted.sha256").st_mode) == 0o400,
+            "unsafe trusted.sha256 permissions")
     trusted_bytes = read_regular_nofollow(release_dir / "trusted.sha256", root=release_dir, require_owner=True)
     require(trusted_bytes.decode("utf-8").strip() == expected_manifest_sha256,
             "release trusted.sha256 mismatch")
@@ -510,11 +534,13 @@ def bootstrap_online(
         box_workdir=str(box_workdir),
         self_sha256=self_sha256,
     )
+    require(idx1.get("machine_id") == machine_id, "release index machine mismatch")
     release_id = str(idx1["release_id"])
     expected_manifest_sha = str(idx1["manifest_sha256"])
     manifest_rel = str(idx1["manifest_relpath"])
 
     # Read staged manifest and all release files from staging_dir (rejecting symlinks & escapes)
+    _check_no_symlinks_abs(staging_dir)
     require(staging_dir.is_dir() and not staging_dir.is_symlink(), f"invalid staging_dir: {staging_dir}")
     staged_manifest_bytes = read_regular_nofollow(staging_dir / manifest_rel, root=staging_dir)
     require(sha256_bytes(staged_manifest_bytes) == expected_manifest_sha, "staged manifest sha256 mismatch")
@@ -522,6 +548,8 @@ def bootstrap_online(
     require(isinstance(manifest, dict), "staged manifest not JSON object")
     assert isinstance(manifest, dict)
     release_dir = box_workdir / "releases" / release_id
+    require(manifest.get("profile") == profile and manifest["bootstrap"]["sha256"] == self_sha256,
+            "manifest task identity mismatch")
     expected_entries = _expected_release_entries(manifest, str(box_workdir), str(release_dir))
     require(manifest.get("contract_sha256") == idx1["contract_sha256"], "index/manifest contract mismatch")
     require(manifest["prompt"]["sha256"] == idx1["prompt_sha256"], "index/manifest prompt mismatch")
@@ -530,14 +558,11 @@ def bootstrap_online(
     index_files = idx1["files"]
     assert isinstance(index_files, dict)
     require(set(index_files) == set(expected_entries) | {manifest_rel}, "index file set mismatch")
-    staged_bytes: dict[str, bytes] = {manifest_rel: staged_manifest_bytes}
-    for rel, exp_sha in expected_entries.items():
-        idx_entry = index_files.get(rel)
-        require(isinstance(idx_entry, dict) and idx_entry.get("sha256") == exp_sha,
-                f"index/manifest hash mismatch for {rel}")
-        raw = read_regular_nofollow(staging_dir / rel, root=staging_dir)
-        require(sha256_bytes(raw) == exp_sha, f"staged file hash mismatch: {rel}")
-        staged_bytes[rel] = raw
+    staged_bytes = _scan_dir_strict_no_extras(staging_dir, set(index_files))
+    for rel, exp_sha in {**expected_entries, manifest_rel: expected_manifest_sha}.items():
+        require(index_files[rel] == {"sha256": exp_sha, "box_target_path": str(release_dir / rel)},
+                f"index file metadata mismatch: {rel}")
+        require(sha256_bytes(staged_bytes[rel]) == exp_sha, f"staged file hash mismatch: {rel}")
     prompt_rel = str(Path(manifest["prompt"]["box_target_path"]).relative_to(release_dir))
     require(str(manifest["contract_sha256"]).encode("utf-8") in staged_bytes[prompt_rel],
             "staged prompt missing contract_sha256")
@@ -675,6 +700,9 @@ def bootstrap_offline(
         release_id=release_id,
         expected_manifest_sha256=expected_manifest_sha,
     )
+    require(rec.get("release_dir") == str(box_workdir / "releases" / release_id)
+            and rec.get("manifest_box_target_path") == verified_manifest["manifest_box_target_path"]
+            and verified_manifest["bootstrap"]["sha256"] == self_sha256, "offline release identity mismatch")
     require(verified_manifest.get("contract_sha256") == rec.get("contract_sha256"),
             "offline contract_sha256 mismatch")
     info = {
@@ -707,7 +735,7 @@ def exec_verified_entry(
     old_argv = sys.argv
     try:
         sys.argv = [str(entry_target), *process_args]
-        rc = mod.main()
+        rc = mod.main(verified=(manifest, loaded))
         return int(rc or 0)
     finally:
         sys.argv = old_argv
@@ -769,11 +797,11 @@ def main(argv: list[str] | None = None) -> int:
                 self_sha256=self_sha,
             )
 
-    if args.exec_process:
-        proc_args = list(args.exec_process)
-        if proc_args and proc_args[0] == "--":
-            proc_args = proc_args[1:]
-        return exec_verified_entry(manifest, loaded, proc_args)
+        if args.exec_process:
+            proc_args = list(args.exec_process)
+            if proc_args and proc_args[0] == "--":
+                proc_args = proc_args[1:]
+            return exec_verified_entry(manifest, loaded, proc_args)
 
     info["storage_probe"] = cap
     print(json.dumps(info, ensure_ascii=False, sort_keys=True))

@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import errno
-import fcntl
 import hashlib
 import json
 import math
@@ -36,7 +34,6 @@ RUN_ID_RE = re.compile(r"\A[A-Za-z0-9_-]{1,80}\Z")
 GEN_DIR_RE = re.compile(r"\Agen_([0-9]{4,})\Z")
 SLICE_RE = re.compile(r"\A\d{8}T\d{6}Z_\d{8}T\d{6}Z_p[1-9]\d*\.json\Z")
 BYIDS_RE = re.compile(r"\A[A-Za-z0-9_-]+_p[1-9]\d*\.json\Z")
-MIN_FREE_BYTES = 32 * 1024 * 1024
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 LEGACY_CONTAMINATION = {"baseline.json", "preview.json", "current.json", "summary.json", "digest.md"}
@@ -132,6 +129,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> str:
             os.close(fd)
         st = os.lstat(tmp_path)
         require(stat.S_IMODE(st.st_mode) == mode, f"mode check failed on {path.name}")
+        require(sha(read(tmp_path, root=parent, require_owner=True)) == expected, "write readback mismatch")
         os.replace(tmp_name, path)
         fsync_dir(parent)
         return expected
@@ -226,48 +224,6 @@ def _ensure_private_dir(path: Path, *, mode: int = 0o700) -> None:
         fsync_dir(path.parent)
 
 
-def _check_storage_ready(box_workdir: Path) -> None:
-    s = str(box_workdir)
-    require(s != "/cursor/stores" and not s.startswith("/cursor/stores/"),
-            "fuse.agent-store workdir forbidden")
-    _ensure_private_dir(box_workdir, mode=0o700)
-    st_root = os.lstat(box_workdir)
-    require(stat.S_IMODE(st_root.st_mode) & 0o077 == 0,
-            f"box_workdir must be private (0700), got {oct(st_root.st_mode)}")
-    vfs = os.statvfs(str(box_workdir))
-    avail = int(vfs.f_bavail) * int(vfs.f_frsize or vfs.f_bsize)
-    require(int(vfs.f_blocks) > 0 and avail >= MIN_FREE_BYTES,
-            f"insufficient storage capacity on {box_workdir}: avail={avail}")
-
-
-def _acquire_profile_lock(box_workdir: Path):
-    """Open and lock `<box_workdir>/control/profile.lock` without ever deleting or replacing it."""
-    control_dir = _check_no_symlinks_under(box_workdir / "control", box_workdir)
-    _ensure_private_dir(control_dir, mode=0o700)
-    st_ctrl = os.lstat(control_dir)
-    require(stat.S_IMODE(st_ctrl.st_mode) & 0o077 == 0,
-            f"control dir must be private (0700), got {oct(st_ctrl.st_mode)}")
-    lock_path = _check_no_symlinks_under(control_dir / "profile.lock", control_dir)
-    if lock_path.exists() or lock_path.is_symlink():
-        st = os.lstat(lock_path)
-        require(not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid(),
-                "unsafe profile.lock")
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | O_NOFOLLOW, 0o600)
-    try:
-        st = os.fstat(fd)
-        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid(), "unsafe profile.lock fd")
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES, errno.EBUSY):
-                raise ValueError(f"profile lock busy ({errno.errorcode.get(exc.errno, exc.errno)})") from exc
-            raise ValueError(f"profile lock error ({exc})") from exc
-    except Exception:
-        os.close(fd)
-        raise
-    return fd
-
-
 def _local_source_bytes(name: str) -> bytes:
     """Read local trusted source file directly via O_NOFOLLOW (for standalone offline verify)."""
     if name == "xwire_bundle":
@@ -355,9 +311,13 @@ def _scan_release_dir_strict(release_dir: Path, expected_relpaths: set[str]) -> 
     return found
 
 
-def _preflight_checked(path: Path, *, bind_runtime: bool = True) -> tuple[dict[str, object], dict[str, types.ModuleType], str]:
+def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object], dict[str, types.ModuleType], str]:
     require(not path.is_symlink(), f"unsafe path {path.name}")
+    bind_runtime = verified is not None
     manifest_path = path.resolve()
+    if bind_runtime:
+        require(str(path) == str(manifest_path) == verified[0]["manifest_box_target_path"],
+                "manifest outside verified release")
     raw = read(manifest_path, require_owner=bind_runtime)
     manifest_sha = sha(raw)
     m = loads(raw)
@@ -383,17 +343,16 @@ def _preflight_checked(path: Path, *, bind_runtime: bool = True) -> tuple[dict[s
 
     if bind_runtime:
         trusted_rec_path = box_workdir / "control" / "trusted.json"
-        if trusted_rec_path.exists() or trusted_rec_path.is_symlink():
-            rec = loads(read(trusted_rec_path, root=box_workdir, require_owner=True))
-            require(isinstance(rec, dict)
-                    and rec.get("profile") == m["profile"]
-                    and rec.get("environment") == c["environment"]
-                    and rec.get("release_id") == c["release_id"]
-                    and rec.get("box_workdir") == str(box_workdir)
-                    and rec.get("manifest_sha256") == manifest_sha
-                    and rec.get("contract_sha256") == m["contract_sha256"],
-                    "control/trusted.json mismatch")
-
+        require(m == verified[0] and raw == verified[1][manifest_path.name], "manifest changed after bootstrap")
+        rec = loads(read(trusted_rec_path, root=box_workdir, require_owner=True))
+        require(isinstance(rec, dict)
+                and rec.get("profile") == m["profile"]
+                and rec.get("environment") == c["environment"]
+                and rec.get("release_id") == c["release_id"]
+                and rec.get("box_workdir") == str(box_workdir)
+                and rec.get("manifest_sha256") == manifest_sha
+                and rec.get("contract_sha256") == m["contract_sha256"],
+                "control/trusted.json mismatch")
     expected_by_rel: dict[str, tuple[str, str, Path]] = {}
     seen_names: set[str] = set()
     rel_contract_root = Path(str(c["release_dir"]))
@@ -410,6 +369,9 @@ def _preflight_checked(path: Path, *, bind_runtime: bool = True) -> tuple[dict[s
     manifest_rel = manifest_path.name
     expected_relpaths = set(expected_by_rel) | {manifest_rel, "trusted.sha256"}
     loaded = _scan_release_dir_strict(release_dir, expected_relpaths)
+    if bind_runtime:
+        require(loaded == verified[1], "release changed after bootstrap")
+        loaded = verified[1]
     require(sha(loaded[manifest_rel]) == manifest_sha, "manifest changed during preflight")
     require(loaded["trusted.sha256"].decode("utf-8").strip() == manifest_sha, "trusted.sha256 changed")
 
@@ -447,29 +409,23 @@ def _preflight_checked(path: Path, *, bind_runtime: bool = True) -> tuple[dict[s
     return m, tools, manifest_sha
 
 
-def preflight(path: Path, *, bind_runtime: bool = True) -> tuple[dict[str, object], dict[str, types.ModuleType]]:
-    m, tools, _ = _preflight_checked(path, bind_runtime=bind_runtime)
-    return m, tools
-
-
 def check(tools: dict[str, types.ModuleType], doc: dict[str, object], brief: bytes) -> dict[str, int]:
     rows = doc["tweets"] + doc["evidence_tweets"]  # type: ignore[operator]
     pairs = tools["check_links"].strict_links(brief.decode("utf-8"), rows)
     return tools["check_authors"].strict_authors(pairs, rows)
 
 
-def verify(args: argparse.Namespace) -> int:
+def verify(args: argparse.Namespace, verified=None) -> int:
     if args.manifest:
-        m, _ = preflight(args.manifest, bind_runtime=False)
+        m, tools, _ = _preflight_checked(args.manifest, verified=verified)
         profile = m["profile"]
         require(args.profile is None or args.profile == profile, "profile mismatch")
     else:
         profile = args.profile
-    pack = _exec_module("xwire_bundle", _local_source_bytes("xwire_bundle"))
-    tools = {
-        "check_links": _exec_module("check_links", _local_source_bytes("check_links")),
-        "check_authors": _exec_module("check_authors", _local_source_bytes("check_authors")),
-    }
+    if verified is None:
+        tools = {name: _exec_module(name, _local_source_bytes(name))
+                 for name in ("xwire_bundle", "check_links", "check_authors")}
+    pack = tools["xwire_bundle"]
     raw = read(args.bundle)
     doc = pack.validate(loads(raw), profile=profile, date=args.date)
     if args.manifest:
@@ -493,7 +449,7 @@ def _validate_stage_relpath(relpath: str) -> Path:
     require(isinstance(relpath, str) and bool(relpath) and not relpath.startswith("/"), "invalid relpath")
     rel = Path(relpath)
     parts = rel.parts
-    require(all(p not in ("", ".", "..") for p in parts), "unsafe relpath")
+    require(parts and str(rel) == relpath and all(p not in ("", ".", "..") for p in parts), "unsafe relpath")
     if relpath == "tasks.json":
         return rel
     if parts[0] == "retry":
@@ -537,16 +493,37 @@ def _cmd_init_run(args: argparse.Namespace, root: Path) -> None:
                      ensure_ascii=False, sort_keys=True))
 
 
-def _cmd_stage_page(args: argparse.Namespace, root: Path) -> None:
+def _cmd_stage_page(args: argparse.Namespace, root: Path, run, manifest, manifest_sha) -> None:
     require(bool(RUN_ID_RE.fullmatch(args.run_id)), "invalid run_id")
     work = _check_no_symlinks_under(root / "runs" / args.run_id, root)
     require(work.is_dir() and not work.is_symlink(), "run directory missing")
+    state = _check_no_symlinks_under(root / "state" / args.run_id, root)
+    require(state.is_dir(), "incomplete init-run")
     rel = _validate_stage_relpath(args.relpath)
     raw = read(args.source)
     parsed = loads(raw)
     require(isinstance(parsed, dict), "staged input must be a JSON object")
+    require(not os.path.lexists(root / "exports" / (args.run_id + ".json")), "run already sealed")
+    previous = None
+    if any(state.iterdir()):
+        previous = _verify_committed_state(state, work, manifest, manifest_sha, args.run_id, args.profile)
+    contract = manifest["collection_contract"]
+    frozen = previous["choices"] if previous else {}
+    if str(rel) == "tasks.json":
+        run.validate_choices(parsed, contract, previous)
+    elif rel.parts[0] in ("site", "by_ids"):
+        tag = rel.parts[1] if rel.parts[0] == "site" else "by_ids"
+        run.require_registered(contract, tag, frozen)
+        if tag == "by_ids":
+            rows = parsed.get("data", parsed.get("tweets", []))
+            require(isinstance(rows, list) and all(isinstance(row, dict) and row.get("id") in frozen["by_ids"]
+                                                    for row in rows), "preview ID selection first")
+    elif rel.parts[0] == "list":
+        require(previous is None, "main list already frozen")
     dst = _check_no_symlinks_under(work / rel, work)
-    dst.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    for parent in reversed(dst.parents):
+        if parent != work and parent.is_relative_to(work):
+            _ensure_private_dir(parent)
     if str(rel) == "tasks.json":
         digest_hex = atomic_write_bytes(dst, raw, mode=0o600)
     else:
@@ -604,18 +581,36 @@ def _verify_committed_state(
     require(isinstance(outputs, dict), "invalid committed outputs, use new run")
     assert isinstance(outputs, dict)
     gen_dir_name = outputs.get("generation_dir")
-    require(isinstance(gen_dir_name, str) and bool(GEN_DIR_RE.fullmatch(gen_dir_name)),
+    require(gen_dir_name == f"gen_{gen:04d}",
             "invalid generation_dir, use new run")
-    for key in ("summary", "digest", "snapshot"):
+    decoded = {}
+    for key, filename in (("summary", "summary.json"), ("digest", "digest.md"), ("snapshot", "snapshot.json")):
         entry = outputs.get(key)
         require(isinstance(entry, dict) and isinstance(entry.get("path"), str)
                 and isinstance(entry.get("sha256"), str) and bool(HASH_RE.fullmatch(entry["sha256"])),
                 f"invalid committed output {key}, use new run")
         assert isinstance(entry, dict)
+        require(entry["path"] == f"{gen_dir_name}/{filename}", "noncanonical committed output")
         p = _check_no_symlinks_under(state_dir / entry["path"], state_dir)
         require(p.parent.name == gen_dir_name, f"output outside generation dir: {key}")
         raw_out = read(p, root=state_dir, require_owner=True)
         require(sha(raw_out) == entry["sha256"], f"committed output {key} tampered, use new run")
+
+        if key != "digest":
+            decoded[key] = loads(raw_out)
+    summary = decoded["summary"]
+    audit = summary["audit"]
+    require(digest(summary) == current["body_digest"] and audit["baseline"] == base_meta["digest"]
+            and audit["choices"] == current["choices"]
+            and {r["path"]: r["sha256"] for r in audit["pages"] if "prior_run" not in r} == current["pages"]
+            and decoded["snapshot"] == dict(generation=gen, fixed=base_meta["digest"], body=digest(summary),
+                                            choices=current["choices"], pages=current["pages"],
+                                            parent_identity=current["parent_identity"])
+            and current["parent_identity"]["prev_cutoff"] == base_doc["prev"]
+            and current["parent_identity"]["last_export_sha256"] == base_doc["last"],
+            "inconsistent committed snapshot, use new run")
+    require(not os.path.lexists(state_dir / gen_dir_name / ".committing"),
+            "uncertain current commit, preserve evidence and use new run")
 
     # Verify every previously registered input page is still intact with identical SHA256
     pages = current.get("pages")
@@ -678,14 +673,8 @@ def process(
         committed = _verify_committed_state(state_dir, work, manifest, manifest_sha, args.run_id, args.profile)
     else:
         require(not sealing, "preview required")
-        if state_dir.exists() or state_dir.is_symlink():
-            require(state_dir.is_dir() and not state_dir.is_symlink(), "unsafe state dir")
-            leftover = list(state_dir.iterdir())
-            require(not leftover,
-                    "interrupted first-generation state without current.json; preserve evidence and use new run")
-        else:
-            state_dir.mkdir(mode=0o700, exist_ok=False)
-            fsync_dir(state_root)
+        require(state_dir.is_dir() and not any(state_dir.iterdir()),
+                "interrupted first-generation state without current.json; preserve evidence and use new run")
 
     exports = _check_no_symlinks_under(root / "exports", root)
     _ensure_private_dir(exports, mode=0o700)
@@ -714,6 +703,9 @@ def process(
 
     if not sealing:
         if committed is None:
+            # Preserve evidence even if chmod or the first baseline link fails.
+            (state_dir / ".started").mkdir(mode=0o700)
+            fsync_dir(state_dir)
             baseline_bytes = (json.dumps(fixed, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
             baseline_sha = write_readonly_exclusive(baseline_path, baseline_bytes, mode=0o400)
             next_gen = 1
@@ -731,7 +723,13 @@ def process(
 
         summary_bytes = (json.dumps(body, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         digest_bytes = run.reader(body, args, lib).encode("utf-8")
+        parent_identity = {
+            "prev_cutoff": args.prev_cutoff,
+            "last_export_run_id": last["audit"]["run_id"] if last else None,
+            "last_export_sha256": digest(last),
+        }
         snapshot_doc = {
+            "parent_identity": parent_identity,
             "generation": next_gen,
             "body": body_dig,
             "fixed": fixed_dig,
@@ -745,11 +743,6 @@ def process(
         snapshot_sha = atomic_write_bytes(snapshot_path, snapshot_bytes, mode=0o600)
         fsync_dir(gen_dir)
 
-        parent_identity = {
-            "prev_cutoff": args.prev_cutoff,
-            "last_export_run_id": last["audit"]["run_id"] if last else None,
-            "last_export_sha256": digest(last),
-        }
         current_doc = {
             "schema_version": 1,
             "run_id": args.run_id,
@@ -775,7 +768,13 @@ def process(
             },
         }
         current_bytes = (json.dumps(current_doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        # Only a marker in the pointed-to generation makes the commit uncertain.
+        pending = gen_dir / ".committing"
+        write_exclusive_bytes(pending, b"pending")
+        fsync_dir(state_dir)
         atomic_write_bytes(current_path, current_bytes, mode=0o600)
+        pending.unlink()
+        fsync_dir(gen_dir)
 
         out_payload = dict(body["coverage_detail"])
         out_payload.update(
@@ -806,7 +805,7 @@ def process(
     body["verification"] = dict(receipt, receipt_sha256=digest(receipt))
     pack.validate(body, profile=args.profile)
     run.guard(last, body)
-    rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest)
+    rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest, verified=args.verified)
     require(rechecked_m == manifest and rechecked_sha == manifest_sha, "manifest changed")
     raw = json.dumps(body, ensure_ascii=False, sort_keys=True)
     raw_bytes = raw.encode("utf-8")
@@ -814,7 +813,7 @@ def process(
     print(json.dumps(dict(path=str(output), file_sha256=sha(raw_bytes), **receipt)))
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, verified=None) -> int:
     parser = argparse.ArgumentParser(allow_abbrev=False)
     subs = parser.add_subparsers(dest="action", required=True)
     for action in ("preview", "seal", "verify", "init-run", "stage-page"):
@@ -843,34 +842,31 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--export-bundle retired: migrate to preview + seal with a v2 manifest")
     args = parser.parse_args(argv)
     if args.action == "verify":
-        return verify(args)
+        if verified is not None and args.manifest is None:
+            args.manifest = Path(verified[0]["manifest_box_target_path"])
+        require(verified is not None or HERE.name == "v2" and HERE.parent.name == "box_tools",
+                "installed verification requires pinned bootstrap")
+        return verify(args, verified)
 
-    manifest, tools, manifest_sha = _preflight_checked(args.manifest, bind_runtime=True)
+    require(verified is not None, "Box commands require pinned bootstrap --exec-process")
+    manifest, tools, manifest_sha = _preflight_checked(args.manifest, verified=verified)
+    args.verified = verified
     require(args.profile == manifest["profile"], "wrong identity")
-    c = manifest["collection_contract"]
-    assert isinstance(c, dict)
-    box_workdir = Path(str(c["workdir"])).resolve()
-    _check_storage_ready(box_workdir)
+    box_workdir = Path(manifest["collection_contract"]["workdir"])
 
     shadow_root = _check_no_symlinks_under(box_workdir / "shadow" / args.profile, box_workdir)
     _ensure_private_dir(shadow_root, mode=0o700)
 
-    lock_fd = _acquire_profile_lock(box_workdir)
-    try:
-        if args.action == "init-run":
-            _cmd_init_run(args, shadow_root)
-            return 0
-        if args.action == "stage-page":
-            _cmd_stage_page(args, shadow_root)
-            return 0
-        require(bool(RUN_ID_RE.fullmatch(args.run_id)), "wrong identity")
-        process(args, shadow_root, manifest, manifest_sha, tools)
+    # Bootstrap holds the stable profile lock through the entire command.
+    if args.action == "init-run":
+        _cmd_init_run(args, shadow_root)
         return 0
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+    if args.action == "stage-page":
+        _cmd_stage_page(args, shadow_root, tools["xwire_run"], manifest, manifest_sha)
+        return 0
+    require(bool(RUN_ID_RE.fullmatch(args.run_id)), "wrong identity")
+    process(args, shadow_root, manifest, manifest_sha, tools)
+    return 0
 
 
 if __name__ == "__main__":

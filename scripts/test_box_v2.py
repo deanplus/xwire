@@ -3,7 +3,6 @@ import datetime as dt
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,24 +52,23 @@ class V2Box(unittest.TestCase):
         result = render_prompt.render_profile(self.cfg, out_dir=root / "rendered")
         self.m = m = result["manifest"]
         self.release_dir = Path(m["collection_contract"]["release_dir"])
-        self.release_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.manifest = Path(m["manifest_box_target_path"])
-        shutil.copy(result["manifest_path"], self.manifest)
-        shutil.copy(result["prompt_path"], m["prompt"]["box_target_path"])
-        for dep in [m["roster"], *m["runtime_deps"]]:
-            target = Path(dep["box_target_path"])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(ROOT / dep["source_in_repo"], target)
-        self.entry = self.release_dir / "scripts/process_x_pages.py"
+        pub = render_prompt.publish_release(self.cfg, release_out_dir=root / "published")
+        launch = [sys.executable, "-I", "-B", str(ROOT / "box_tools/v2/bootstrap.py"),
+                  "--machine-id", box["mac_machine_id"], "--profile", self.cfg["profile"],
+                  "--expected-bootstrap-sha256", pub["bootstrap_sha256"], "--box-workdir", str(root)]
+        subprocess.run([*launch, "--index-source", pub["index_path"], "--staging-dir", pub["release_stage_dir"]],
+                       capture_output=True, check=True)
+        self.launch = [*launch, "--offline", "--exec-process"]
         self.base = root / "shadow/example_ai"
         self.brief = root / "brief.md"
         self.brief.write_text("")
-        (self.release_dir / "trusted.sha256").write_text(hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         self.new("sample")
 
     def new(self, name, prev="first"):
         self.work = self.base / "runs" / name
-        self.work.mkdir(parents=True)
+        subprocess.run([*self.launch, "init-run", "--manifest", str(self.manifest), "--profile", "example_ai",
+                        "--run-id", name], capture_output=True, check=True)
         self.state = self.base / "state" / name
         self.out = self.base / "exports" / (name + ".json")
         self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", name,
@@ -82,7 +80,7 @@ class V2Box(unittest.TestCase):
                                           end_time=end.isoformat(), **meta), data=rows))
 
     def invoke(self, action, ok=True, extra=()):
-        cmd = [sys.executable, "-I", "-B", str(self.entry), action, *self.opts]
+        cmd = [*self.launch, action, *self.opts]
         if action == "seal":
             cmd.extend(["--brief", str(self.brief)])
         if action == "verify":
@@ -287,8 +285,8 @@ class V2Box(unittest.TestCase):
         moved = next(r for r in doc["evidence_tweets"] if r["id"] == "4")
         self.assertEqual(set(moved["sources"]), {"by_ids", "list"})
         self.assertNotIn("4", doc["coverage_detail"]["tasks"][0]["ids"])
-        # Installed Box layout (releases/r1/scripts/process_x_pages.py + tools/check_*.py) supports standalone verify.
-        installed = subprocess.run([sys.executable, "-I", "-B", str(self.entry), "verify", str(self.out),
+        # Installed Box layout (releases/r1/scripts/process_x_pages.py + tools/check_*.py) supports bootstrapped verify.
+        installed = subprocess.run([*self.launch, "verify", str(self.out),
                                     "--manifest", str(self.manifest), "--brief", str(self.brief)],
                                    text=True, capture_output=True)
         self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
@@ -315,6 +313,8 @@ class V2Box(unittest.TestCase):
         # A self-consistent copy of another runtime is not trusted for offline execution.
         dep = next(d for d in self.m["runtime_deps"] if d["name"] == "check_links")
         other = Path(dep["box_target_path"])
+        for target in (other, self.manifest, self.release_dir / "trusted.sha256"):
+            target.chmod(0o600)
         other.write_bytes(other.read_bytes() + b"\n# different build")
         dep["sha256"] = hashlib.sha256(other.read_bytes()).hexdigest()
         write(self.manifest, self.m)
