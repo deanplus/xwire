@@ -92,6 +92,14 @@ def validate(doc, *, profile=None, date=None):
             and match(HASH, audit.get("contract_sha256")) and isinstance(audit.get("pages"), list)
             and audit["pages"], "missing audit")
     check_receipt(doc)
+    require(all(isinstance(t, dict) and isinstance(t.get("tag"), str) and t["tag"]
+                and type(t.get("met")) is bool and isinstance(t.get("reasons"), list)
+                and t["met"] == (not t["reasons"]) for t in detail["tasks"]), "invalid task detail")
+    require(detail["plan_status"] != "met" or (all(t["met"] for t in detail["tasks"])
+            and not detail.get("unscanned_history")), "unresolved gaps")
+    require(all(isinstance(p, dict) and match(HASH, p.get("sha256")) and isinstance(p.get("task"), str)
+                for p in audit["pages"]), "invalid page audit")
+    origins = {(p["task"], p["sha256"]) for p in audit["pages"]}
     seen, users = set(), {}
     for field in ("tweets", "evidence_tweets"):
         rows = doc.get(field)
@@ -103,6 +111,10 @@ def validate(doc, *, profile=None, date=None):
                     and isinstance(row.get("sources"), list) and row["sources"]
                     and all(isinstance(s, str) and s.strip() for s in row["sources"])
                     and row.get("provider") != "fxtwitter" and "fx_author" not in row, "bad tweet identity")
+            refs = row.get("origins")
+            require(isinstance(refs, list) and refs and all(isinstance(x, dict) and
+                    (x.get("source"), x.get("page_sha256")) in origins for x in refs)
+                    and {x["source"] for x in refs} == set(row["sources"]), "missing page origin")
             aid, handle = row["author_id"], row["username"].lower()
             require(users.setdefault(aid, handle) == handle, "conflicting author")
             seen.add(row["id"])

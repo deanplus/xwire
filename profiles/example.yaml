@@ -50,6 +50,7 @@ grok_box:
   mac_machine_id: "00000000-0000-0000-0000-000000000000"
   chat_target: "Example Daily Bot"
   collection_policy:
+    contract_version: 2
     connector: "free_x_mcp"
     strategy: exhaustive_list                      # exhaustive_list | list_first_hotspot_followup
     max_items_per_page: 25
@@ -58,29 +59,48 @@ grok_box:
     allow_paid_x_api: false                        # 固定 false，校验器强制断言不得为 true
   search_groups:
     - id: box_g1_labs
+      when: list_gap
+      kind: sample
+      pages: 1
+      extra_order: null
       label: "第 1 组（示例免费搜索组）"
       query: "(from:example_lab OR from:example_dev) -is:retweet -is:reply"
       sort_order: relevancy
       notes: "仅使用免费连接器查询，列表穷尽完成时跳过本组"
   runtime_deps:
     - name: process_x_pages
-      source_in_repo: "box_tools/process_x_pages.py"
+      source_in_repo: "box_tools/v2/process_x_pages.py"
       box_target_path: "/home/box/example-daily/scripts/process_x_pages.py"
       required: true
       fallback_policy: "none_fail_closed"
-      cli_contract: "多页路径必须合并传入单个 --site 参数，禁止重复 --site 标志"
+      cli_contract: "由 process_x_pages.py preview / seal 统一调用，详见 B3"
     - name: check_links
-      source_in_repo: "box_tools/check_links.py"
+      source_in_repo: "box_tools/v2/check_links.py"
       box_target_path: "/home/box/example-daily/tools/check_links.py"
-      required: false
-      fallback_policy: "disclose_manual_link_audit"
-      cli_contract: "tools/check_links.py [--include-json-txt] <brief.md> <assets_dir_or_file...>"
+      required: true
+      fallback_policy: "none_fail_closed"
+      cli_contract: "由 process_x_pages.py preview / seal 统一调用，详见 B3"
     - name: check_authors
-      source_in_repo: "box_tools/check_authors.py"
+      source_in_repo: "box_tools/v2/check_authors.py"
       box_target_path: "/home/box/example-daily/tools/check_authors.py"
-      required: false
-      fallback_policy: "disclose_manual_author_audit"
-      cli_contract: "tools/check_authors.py [--include-json-txt] <brief.md> <assets_dir_or_file...>"
+      required: true
+      fallback_policy: "none_fail_closed"
+      cli_contract: "由 process_x_pages.py preview / seal 统一调用，详见 B3"
+    - name: xwire_bundle
+      source_in_repo: "scripts/xwire_bundle.py"
+      box_target_path: "/home/box/example-daily/scripts/xwire_bundle.py"
+      required: true
+      fallback_policy: "none_fail_closed"
+    - name: xwire_run
+      source_in_repo: "box_tools/v2/xwire_run.py"
+      box_target_path: "/home/box/example-daily/scripts/xwire_run.py"
+      required: true
+      fallback_policy: "none_fail_closed"
+    - name: legacy_pages
+      source_in_repo: "box_tools/process_x_pages.py"
+      box_target_path: "/home/box/example-daily/scripts/legacy_pages.py"
+      required: true
+      fallback_policy: "none_fail_closed"
   editorial:
     max_chars: 3200
     audience: "面向示例读者的 15 分钟中文日报"

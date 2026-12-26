@@ -201,6 +201,61 @@ def _validate_search_groups(groups: Any, field_name: str) -> list[dict[str, Any]
     return validated
 
 
+def box_contract(profile):
+    """Only explicit, free Box policy fields enter the certified contract."""
+    box, si = profile["grok_box"], profile["source_identity"]
+    cp = box["collection_policy"]
+    if "contract_version" not in cp:
+        return None
+
+    def check(ok, field):
+        if not ok:
+            raise ConfigError(f"invalid or missing v2 Box policy: {field}")
+
+    check(type(cp["contract_version"]) is int and cp["contract_version"] == 2, "contract_version")
+    check(set(cp) <= {"connector", "contract_version", "strategy", "require_hourly_reconciliation",
+                      "max_items_per_page", "hotspot_followup_only", "allow_paid_x_api", "hotspot_order",
+                      "hotspot_kind"}, "unexpected collection_policy field")
+    check(cp.get("connector") == "free_x_mcp" and cp["allow_paid_x_api"] is False, "connector")
+    check(si["list_filter"].split() in (["-is:reply", "-is:retweet"], ["-is:retweet", "-is:reply"]), "list_filter")
+    limit = cp.get("max_items_per_page")
+    check(type(limit) is int and 1 <= limit <= 25, "max_items_per_page")
+    hot = cp.get("strategy") == "list_first_hotspot_followup"
+    check((hot or cp.get("strategy") == "exhaustive_list") and cp.get("hotspot_followup_only") is hot
+          and type(cp.get("require_hourly_reconciliation")) is bool, "strategy/hourly/hotspot")
+    sorts = ("recency", "relevancy")
+    if hot:
+        check(not box["search_groups"] and cp.get("hotspot_kind") in ("sample", "exhaustive")
+              and cp.get("hotspot_order") in sorts, "hotspot_kind/order")
+    else:
+        check("hotspot_kind" not in cp and "hotspot_order" not in cp, "unexpected hotspot")
+    groups = []
+    for g in box["search_groups"]:
+        gid = g["id"]
+        check(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", gid)
+              and gid.lower() not in ("list", "gap", "counts", "by_ids", "site", "hotspot", "history")
+              and not gid.startswith(("hot_", "counts_")) and not gid.endswith("_extra"), gid)
+        check(g.get("when") in ("always", "list_gap") and g.get("kind") in ("sample", "exhaustive")
+              and type(g.get("pages")) is int and g["pages"] == 1 and g.get("sort_order") in sorts
+              and "extra_order" in g and g["extra_order"] in (None, *sorts)
+              and g["extra_order"] != g["sort_order"] and g.get("max_results", limit) == limit, gid)
+        groups.append({k: g[k] for k in ("id", "when", "kind", "pages", "query", "sort_order", "extra_order")})
+    deps = {d["name"]: d for d in box["runtime_deps"]}
+    for name in ("process_x_pages", "check_links", "check_authors", "xwire_bundle", "xwire_run", "legacy_pages"):
+        dep = deps.get(name, {})
+        root = "scripts" if name == "xwire_bundle" else "box_tools/v2"
+        source = "box_tools/process_x_pages.py" if name == "legacy_pages" else f"{root}/{name}.py"
+        check(dep.get("required") is True and dep["source_in_repo"] == source
+              and Path(dep["box_target_path"]).name == name + ".py", name)
+        if name in ("xwire_bundle", "xwire_run", "legacy_pages"):
+            check(Path(dep["box_target_path"]).parent == Path(deps["process_x_pages"]["box_target_path"]).parent,
+                  "place helpers next to process_x_pages")
+    return dict(version=2, profile=profile["profile"], workdir=box["box_workdir"], connector=cp["connector"],
+                list_query=si["list_query"], max_items_per_page=limit, hourly=cp["require_hourly_reconciliation"],
+                groups=groups, hotspot_kind=cp.get("hotspot_kind"), hotspot_order=cp.get("hotspot_order"),
+                max_events=5, max_by_ids=7, mode="shadow")
+
+
 def validate_profile(
     raw: dict[str, Any],
     *,
@@ -410,7 +465,7 @@ def validate_profile(
     work_subdir = xurl_cfg.get("work_subdir") or f"{profile_name}-daily-xurl"
     work_root = resolve_anchored_path(work_subdir, data_root, "xurl.work_subdir")
 
-    return {
+    result = {
         "schema_version": 1,
         "profile": profile_name,
         "title": raw["title"].strip(),
@@ -456,6 +511,9 @@ def validate_profile(
             "editorial": editorial,
         },
     }
+
+    box_contract(result)
+    return result
 
 
 def load_profile(

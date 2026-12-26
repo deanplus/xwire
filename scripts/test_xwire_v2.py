@@ -82,14 +82,15 @@ class V2Safety(unittest.TestCase):
         old.mkdir()
         cfg = dict(name="ai", grok_pack_dir=root, legacy_grok_pack_dir=old)
         row = dict(id="1", author_id="2", username="alice", text="text",
-                   sources=["list"], created_at_utc="2026-12-25T05:00:00Z")
+                   sources=["list"], origins=[dict(source="list", page_sha256="b"*64)], created_at_utc="2026-12-25T05:00:00Z")
         doc = dict(bundle_version=2, profile="ai", collector="grok-box", report_date="2026-12-26",
                    cutoff_bj="2026-12-26T08:00:00+08:00", window_start_bj="2026-12-25T08:00:00+08:00",
                    prev_cutoff_bj=None, merged_unique_tweets=1, run_status="partial",
                    groups=[{"tag": "list"}], coverage=dict(status="partial", incomplete_groups=[]),
-                   coverage_detail=dict(version=2, plan_status="met", tasks=[dict(tag="list")]),
-                   audit=dict(run_id="sample", contract_sha256="a"*64, pages=[{"sha256":"b"*64}]),
-                   tweets=[row], evidence_tweets=[dict(row, id="3", author_id="4", username="bob",
+                   coverage_detail=dict(version=2, plan_status="met", tasks=[dict(tag="list", met=True, reasons=[])]),
+                   audit=dict(run_id="sample", contract_sha256="a"*64, pages=[{"sha256":"b"*64, "task":"list"}, {"sha256":"c"*64, "task":"gap"}]),
+                   tweets=[row], evidence_tweets=[dict(row, id="3", author_id="4", username="bob", sources=["gap"],
+                       origins=[dict(source="gap", page_sha256="c"*64)],
                        created_at_utc="2026-12-24T05:00:00Z")])
         receipt = dict(body_sha256=bundle.digest(doc), brief_sha256="b"*64, checker_version="xwire-2",
                        citations_verified=True, total_status_links=1, unique_status_ids=1)
@@ -117,7 +118,7 @@ class V2Safety(unittest.TestCase):
              "data": [{"id": "1", "text": "text", "author": {"id": "2", "username": "alice"}}]},
         ):
             target.write_text(json.dumps(conflict))
-            proc = subprocess.run([sys.executable, str(ROOT / "box_tools/check_authors.py"),
+            proc = subprocess.run([sys.executable, str(ROOT / "box_tools/v2/check_authors.py"),
                                    str(brief), str(target)], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)
             self.assertTrue(json.loads(proc.stdout)["mismatches"])

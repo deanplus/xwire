@@ -1,0 +1,210 @@
+"""Isolated clean-profile B3, Box, and offline Mac round trips."""
+import datetime as dt
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import yaml
+import render_prompt
+import xwire_config as config
+
+ROOT = Path(__file__).resolve().parents[1]
+ENTRY = ROOT / "box_tools/v2/process_x_pages.py"
+START = dt.datetime(2026, 12, 25, tzinfo=dt.timezone.utc)
+END = START + dt.timedelta(days=1)
+
+
+def tweet(n, stamp=START):
+    return dict(id=str(n), author_id="101", username="Alice", text=f"tweet {n}", created_at=stamp.isoformat())
+
+
+def write(file, obj):
+    file.parent.mkdir(exist_ok=True, parents=True)
+    file.write_text(json.dumps(obj))
+    return file
+
+
+class V2Box(unittest.TestCase):
+    def setup_box(self, hot=False, hourly=False):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = root = Path(tmp.name).resolve()
+        raw = yaml.safe_load((ROOT / "profiles/example.yaml").read_text())
+        box = raw["grok_box"]
+        for dep in box["runtime_deps"]:
+            dep["box_target_path"] = dep["box_target_path"].replace(box["box_workdir"], str(root))
+        box["box_workdir"] = str(root)
+        box["collection_policy"]["require_hourly_reconciliation"] = hourly
+        group = box["search_groups"][0]
+        group.update(id="main_search", when="always", extra_order="recency")
+        self.query = group["query"]
+        if hot:
+            box["search_groups"] = []
+            box["collection_policy"].update(strategy="list_first_hotspot_followup", hotspot_followup_only=True,
+                                             hotspot_kind="exhaustive", hotspot_order="recency")
+        self.raw = raw
+        self.cfg = config.load_profile(profile_file=write(root/"fixture.yaml", raw))
+        result = render_prompt.render_profile(self.cfg, out_dir=root/"rendered")
+        self.m = m = result["manifest"]
+        self.manifest = Path(m["manifest_box_target_path"])
+        shutil.copy(result["manifest_path"], self.manifest)
+        shutil.copy(result["prompt_path"], m["prompt"]["box_target_path"])
+        for dep in [m["roster"], *m["runtime_deps"]]:
+            target = Path(dep["box_target_path"])
+            target.parent.mkdir(exist_ok=True)
+            shutil.copy(ROOT / dep["source_in_repo"], target)
+        self.entry = root/"scripts/process_x_pages.py"
+        self.base = root/"shadow/example_ai"
+        self.brief = root/"brief.md"
+        self.brief.write_text("")
+        (root/"trusted.sha256").write_text(hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        self.new("sample")
+
+    def new(self, name, prev="first"):
+        self.work = self.base/"runs"/name
+        self.work.mkdir(parents=True)
+        self.out = self.base/"exports"/(name+".json")
+        self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", name,
+                     "--start", START.isoformat(), "--end", END.isoformat(), "--prev-cutoff", prev]
+
+    def page(self, folder, rows, start=START, end=END, num=1, **meta):
+        file = self.work/folder/f"{start:%Y%m%dT%H%M%SZ}_{end:%Y%m%dT%H%M%SZ}_p{num}.json"
+        return write(file, dict(meta=dict(result_count=len(rows), start_time=start.isoformat(),
+                                          end_time=end.isoformat(), **meta), data=rows))
+
+    def invoke(self, action, ok=True, extra=()):
+        cmd = [sys.executable, str(self.entry), action, *self.opts]
+        if action == "seal":
+            cmd.extend(["--brief", str(self.brief)])
+        if action == "verify":
+            cmd = [sys.executable, str(ENTRY), action, str(self.out)]
+        result = subprocess.run([*cmd, *extra], text=True, capture_output=True)
+        self.assertEqual(result.returncode == 0, ok, result.stderr + result.stdout[:300])
+        return json.loads(result.stdout) if result.stdout else None
+
+    def test_controls_and_tampering(self):
+        self.setup_box()
+        self.invoke("preview", False)
+        self.invoke("seal", False)
+        self.invoke("--export-bundle", False)
+        path = self.page("list", [])
+        write(path, {"data":[]})
+        self.invoke("preview", False)
+        path = self.page("list", [])
+        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        search = self.page("site/main_search", [], query="wrong")
+        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        self.page("site/main_search", [], query=self.query)
+        self.invoke("seal", False)
+        self.assertEqual(self.invoke("preview")["plan_status"], "met")
+        self.invoke("seal")
+        self.assertEqual(json.loads(self.out.read_bytes())["run_status"], "empty")
+        self.invoke("seal", False)
+        self.new("again", END.isoformat())
+        self.page("list", [])
+        self.invoke("preview")
+        self.invoke("seal", False)
+        self.page("list", [tweet(5)])
+        self.invoke("preview", False)
+        self.assertFalse(self.out.exists())
+        (self.root/"trusted.sha256").unlink()
+        self.invoke("preview", False)
+        self.m["collection_contract"]["hourly"] = True
+        pf = render_prompt.verify_box_preflight(self.m, lambda p: Path(p).read_bytes(), expected_profile=self.cfg)
+        self.assertFalse(pf["ok"])
+        for k, v in (("connector", "paid"), ("max_items_per_page", True), ("strategy", "other")):
+            policy = self.raw["grok_box"]["collection_policy"]
+            old, policy[k] = policy[k], v
+            with self.assertRaises(config.ConfigError):
+                config.load_profile(profile_file=write(self.root/"bad.yaml", self.raw))
+            policy[k] = old
+
+    def test_gap_sample_receipt_and_replay(self):
+        self.setup_box(hourly=True)
+        prev = START-dt.timedelta(minutes=95)
+        self.opts[-1] = prev.isoformat()
+        self.page("list", [tweet(i) for i in range(1, 21)], next_token="secret")
+        self.page("list", [tweet(i) for i in range(21, 32)], num=2, pagination_token="secret")
+        self.page("gap", [tweet(32, prev), tweet(33, prev)], prev, START)
+        self.page("site/main_search", [tweet(1)], next_token="tail-token")
+        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        for label, a, b, n in [("list", START, END, 31), ("gap", prev, START, 2)]:
+            buckets = []
+            s = a
+            while s < b:
+                e = min(s.replace(minute=0) + dt.timedelta(hours=1), b)
+                buckets.append(dict(start=s.isoformat(), end=e.isoformat(), tweet_count=n if s == a else 0))
+                s = e
+            self.page("counts/"+label, buckets, a, b)
+        write(self.work/"tasks.json", dict(by_ids=["34", "35"]))
+        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        write(self.work/"by_ids/b_p1.json", dict(data=[tweet(i, prev) for i in (34, 35)]))
+        detail = self.invoke("preview")
+        self.assertEqual(detail["plan_status"], "met")
+        self.assertEqual((detail["main_count"], detail["evidence_count"]), (31, 4))
+        self.brief.write_text("https://x.com/bob/status/34")
+        self.invoke("seal", False)
+        self.assertFalse(self.out.exists())
+        links = "\n".join(f"https://x.com/ALICE/status/{i}" for i in [*range(1,36), 1])
+        self.brief.write_text(links)
+        result = self.invoke("seal")
+        self.assertEqual((result["unique_status_ids"], result["total_status_links"]), (35, 36))
+        self.assertNotIn("secret", self.out.read_text())
+        self.assertEqual(json.loads(self.out.read_text())["run_status"], "partial")
+        self.assertIsNone(self.invoke("verify")["citations_verified"])
+        args = ["--brief", str(self.brief)]
+        self.assertTrue(self.invoke("verify", extra=args)["brief_hash_match"])
+        self.brief.write_text(links+"\nother text")
+        replay = self.invoke("verify", extra=args)
+        self.assertEqual((replay["brief_hash_match"], replay["citations_verified"]), (False, True))
+        for url in ("x.com/i/status/1", "x.com/alice/status/500", "bad.com/alice/status/1", "x.com/bob/status/1"):
+            self.brief.write_text(links+"\nhttps://"+url)
+            self.assertFalse(self.invoke("verify", False, args)["citations_verified"])
+        doc = json.loads(self.out.read_text())
+        doc["evidence_tweets"].pop()
+        write(self.out, doc)
+        self.invoke("verify", False)
+
+    def test_hotspot_and_pagination(self):
+        self.setup_box(hot=True)
+        for n in range(3):
+            self.page("list", [tweet(i) for i in range(1+n*21, min(63, 22+n*21))], num=n+1,
+                      **({"next_token":str(n+1)} if n < 2 else {}))
+        self.invoke("preview")
+        self.invoke("seal", False)
+        d = dict(hotspots=dict(hot_1=dict(event="launch", query="abc")), reason="one event")
+        write(self.work/"tasks.json", d)
+        self.invoke("preview")
+        self.page("site/hot_1", [tweet(1)], next_token="later")
+        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        self.page("site/hot_1", [tweet(2)], num=2, pagination_token="wrong")
+        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        self.page("site/hot_1", [tweet(2)], num=2, pagination_token="later")
+        write(self.work/"tasks.json", {})
+        self.invoke("preview", False)
+        write(self.work/"tasks.json", d)
+        self.assertEqual(self.invoke("preview")["plan_status"], "met")
+        self.brief.write_text("\n".join(f"https://x.com/alice/status/{i}" for i in [*range(1,63), *range(1,30)]))
+        result = self.invoke("seal")
+        self.assertEqual((result["unique_status_ids"], result["total_status_links"]), (62, 91))
+
+    def test_clipping_missing_middle_conflict_and_symlink(self):
+        self.setup_box()
+        self.page("list", [tweet(1)], end=START+dt.timedelta(hours=1))
+        self.page("list", [], start=END-dt.timedelta(hours=1))
+        site = self.page("site/main_search", [tweet(1)])
+        d = dict(adjustments={str(site.relative_to(self.work)): dict(end_time=(END-dt.timedelta(seconds=29)).isoformat())})
+        write(self.work/"tasks.json", d)
+        detail = self.invoke("preview")
+        self.assertIn("slice_gap", detail["tasks"][0]["reasons"])
+        self.assertEqual(detail["tasks"][1]["uncovered"][0][0], (END-dt.timedelta(seconds=29)).isoformat())
+        self.page("site/main_search", [dict(tweet(1), username="bob")])
+        self.invoke("preview", False)
+        site.unlink()
+        site.symlink_to(self.manifest)
+        self.invoke("preview", False)

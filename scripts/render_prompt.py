@@ -26,6 +26,7 @@ import tempfile
 from typing import Any
 
 import xwire_config
+import xwire_bundle
 
 LEGACY_BYTE_BASELINES: dict[str, int] = {
     "ai": 36612,      # grok-bot-ai.md (9639) + grok-bot-ai-runbook.md (26973)
@@ -110,6 +111,9 @@ def _format_box_search_groups(groups: list[dict[str, Any]], hotspot_only: bool) 
         notes = g.get("notes") or ""
         lines.append(f"{idx}. **{label}**（`{g['id']}`，排序：`{sort_order}`）")
         lines.append(f"   - 查询式：`{g['query']}`")
+        if "when" in g:
+            lines.append(f"   - 条件 {g['when']}，方式 {g.get('kind')}，起始页数 {g.get('pages')}，"
+                         f"追加排序最多一屏 {g.get('extra_order') or '禁止'}")
         if notes:
             lines.append(f"   - 说明：{notes}")
     return "\n".join(lines)
@@ -243,6 +247,15 @@ def render_profile(
     template_bytes = tmpl_path.read_bytes()
     runbook_bytes = runbook_path.read_bytes()
     sanitized_ctx = build_render_context(validated_profile)
+    contract = xwire_config.box_contract(validated_profile)
+    contract_note = "legacy_unknown，缺少 contract_version 和 v2 执行规则，禁止封存。"
+    if contract and build_dir == (proj / "build").resolve():
+        build_dir = build_dir / "shadow"
+    if contract:
+        sanitized_ctx["collection_contract"] = contract
+        contract_note = f"v2 shadow，策略 SHA-256 {xwire_bundle.digest(contract)}。仅限隔离演练，禁止正式同步。"
+        if contract["hotspot_kind"]:
+            contract_note += f" 热点查询 {contract['hotspot_kind']}，排序 {contract['hotspot_order']}。"
 
     # Verify required roster file exists, is non-empty, and has >= 1 valid handle (single-read)
     roster_abs = Path(validated_profile["paths"]["roster_path"])
@@ -328,9 +341,9 @@ def render_profile(
         "grok_box.box_roster_path",
     )
     hourly_reconciliation_b3_note = (
-        "（本配置要求按小时计数对账：传入全部 `--counts c1.json c2.json ...`）"
+        "（本配置要求按小时计数对账：使用 counts 目录）"
         if cp.get("require_hourly_reconciliation")
-        else "（本配置不要求按小时计数对账，无需传 `--counts`）"
+        else "（本配置不要求按小时计数对账，无需 counts）"
     )
 
     timestamp_line = (
@@ -378,6 +391,7 @@ def render_profile(
         "{{xwire_repo_display}}": xwire_repo_display,
         "{{grok_pack_dir_display}}": grok_pack_dir_display,
         "{{timestamp_line}}": timestamp_line,
+        "{{contract_note}}": contract_note,
         "{{title}}": sanitized_ctx["title"],
         "{{schedule_hint}}": sanitized_ctx["schedule_hint"] or "按定时任务触发",
         "{{box_workdir}}": box_workdir,
@@ -467,6 +481,11 @@ def render_profile(
             "legacy_grok_pack_subdir": paths["legacy_grok_pack_subdir"],
         },
     }
+    if contract:
+        if include_timestamp:
+            raise RenderError("v2 requires deterministic rendering")
+        manifest_doc.update(schema_version=2, collection_contract=contract,
+                            contract_sha256=xwire_bundle.digest(contract))
     if include_timestamp:
         manifest_doc["rendered_at_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -572,6 +591,16 @@ def verify_box_preflight(
 
     # Resolve trusted canonical Box target paths from effective_profile
     box_cfg = effective_profile.get("grok_box") or {}
+    if ("contract_version" in box_cfg["collection_policy"] or manifest.get("schema_version") != 1
+            or "collection_contract" in manifest or "contract_sha256" in manifest):
+        try:
+            with tempfile.TemporaryDirectory() as scratch:
+                expected = render_profile(effective_profile, project_root=effective_repo_root,
+                                          out_dir=Path(scratch))["manifest"]
+            if xwire_bundle.digest(expected) != xwire_bundle.digest(manifest):
+                blocking_errors.append("v2 manifest differs from authoritative re-render")
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            blocking_errors.append(f"v2 re-render failed: {exc}")
     exp_roster_rel = (effective_profile.get("paths") or {}).get("roster_file")
     try:
         exp_workdir = xwire_config._validate_canonical_box_path(
@@ -1150,7 +1179,7 @@ def main(argv: list[str] | None = None) -> None:
         if not manifest_path.is_file():
             sys.exit(f"Manifest file not found: {manifest_path}")
         try:
-            manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_doc = xwire_bundle.loads(manifest_path.read_bytes())
         except Exception as exc:
             sys.exit(f"Failed to parse manifest JSON {manifest_path}: {exc}")
         exp_prof: dict[str, Any] | None = None

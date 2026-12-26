@@ -45,8 +45,22 @@ import xurl_daily
 import xurl_fx
 import xwire_config
 from test_xwire_v2 import V2Safety
+from test_box_v2 import V2Box
 
 _X_SCHEME = "https://" + "x.com"
+
+
+def legacy_example():
+    """Retain v1 fixtures for diagnostic and optional-dependency regression tests."""
+    raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+    box = raw["grok_box"]
+    box["collection_policy"].pop("contract_version")
+    box["runtime_deps"] = box["runtime_deps"][:3]
+    for dep in box["runtime_deps"]:
+        dep["source_in_repo"] = dep["source_in_repo"].replace("/v2/", "/")
+    for dep in box["runtime_deps"][1:]:
+        dep["required"] = False
+    return raw
 
 
 class TestXwireConfigB1(unittest.TestCase):
@@ -76,7 +90,7 @@ class TestXwireConfigB1(unittest.TestCase):
             with self.assertRaises(xwire_config.ConfigError):
                 xwire_config.validate_finite_nonneg(bad_val, "budget")
 
-        example_raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        example_raw = legacy_example()
         bad_doc = copy.deepcopy(example_raw)
         bad_doc["xurl"]["default_budget_usd"] = 1.0
         bad_doc["xurl"]["search_reserve_usd"] = 1.5
@@ -84,7 +98,7 @@ class TestXwireConfigB1(unittest.TestCase):
             xwire_config.validate_profile(bad_doc, project_root=REPO_ROOT)
 
     def test_path_escape_rejected(self) -> None:
-        example_raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        example_raw = legacy_example()
         bad_doc = copy.deepcopy(example_raw)
         bad_doc["paths"]["roster_file"] = "../../etc/passwd"
         with self.assertRaises(xwire_config.ConfigError):
@@ -884,7 +898,7 @@ class TestRound1ReviewFixes(unittest.TestCase):
             (root / "profiles").mkdir()
             (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             raw["grok_box"]["runtime_deps"][0]["expected_sha256"] = "0" * 64
@@ -953,7 +967,7 @@ class TestRound1ReviewFixes(unittest.TestCase):
             (root / "profiles").mkdir()
             (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo"
             raw["paths"]["wiki_root"] = str(yaml_wiki)
             raw["paths"]["roster_file"] = "rosters/demo.json"
@@ -1257,7 +1271,7 @@ class TestRound2ReviewFixes(unittest.TestCase):
             self.assertEqual(handles, ["alice"])
             self.assertEqual(r_sha, hashlib.sha256(roster_file.read_bytes()).hexdigest())
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             profile_yml = root / "profiles" / "demo.yaml"
@@ -1368,7 +1382,7 @@ class TestRound3ReviewFixes(unittest.TestCase):
             roster_file = root / "rosters" / "demo.json"
             roster_file.write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             # Mark check_links as required=True in addition to process_x_pages
@@ -1573,7 +1587,7 @@ class TestGrokPreflightFixes(unittest.TestCase):
             (root / "profiles").mkdir()
             (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo_reconcile"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             raw["grok_box"]["box_workdir"] = "/home/box/demo-daily"
@@ -1808,7 +1822,7 @@ class TestGrokPreflightFixes(unittest.TestCase):
             (root / "profiles").mkdir()
             (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo_path"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             raw["paths"]["grok_pack_subdir"] = "grok-packs/demo_path"
@@ -2038,7 +2052,7 @@ class TestPostCutoverRound2ReviewFixes(unittest.TestCase):
             (root / "profiles").mkdir()
             (root / "rosters" / "demo.json").write_text(json.dumps({"handles": ["alice"]}), encoding="utf-8")
 
-            raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+            raw = legacy_example()
             raw["profile"] = "demo_home"
             raw["paths"]["roster_file"] = "rosters/demo.json"
             p_yml = root / "profiles" / "demo_home.yaml"
@@ -2451,7 +2465,7 @@ class TestFullReviewFixesWS1toWS4(unittest.TestCase):
             xurl_daily.DEFAULT_SHARED_CACHE = orig_cache
         self.addCleanup(_restore)
 
-        base_yaml = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        base_yaml = legacy_example()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_root = root / "data"
@@ -3094,7 +3108,7 @@ class TestFullReviewFixesWS1toWS4(unittest.TestCase):
                 self.assertTrue(json.loads(r_md.stdout)["parse_errors"])
 
     def test_ws4_config_preflight_cli_symlink_box_root_and_export_roster(self) -> None:
-        base_yaml = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        base_yaml = legacy_example()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shutil.copytree(REPO_ROOT / "templates", root / "templates")
@@ -3219,7 +3233,7 @@ class TestFullReviewFixesWS1toWS4(unittest.TestCase):
             xurl_daily.DEFAULT_SHARED_CACHE = orig_cache
         self.addCleanup(_restore)
 
-        base_yaml = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
+        base_yaml = legacy_example()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             now = dt.datetime(2026, 12, 23, 8, 5, tzinfo=xurl_daily.TZ_BJ)
