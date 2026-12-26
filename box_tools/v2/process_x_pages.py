@@ -426,13 +426,62 @@ def verify(args: argparse.Namespace, verified=None) -> int:
         tools = {name: _exec_module(name, _local_source_bytes(name))
                  for name in ("xwire_bundle", "check_links", "check_authors")}
     pack = tools["xwire_bundle"]
-    raw = read(args.bundle)
-    doc = pack.validate(loads(raw), profile=profile, date=args.date)
+    target_path = args.bundle
+    raw = read(target_path)
+    parsed = loads(raw)
+    brief_path = args.brief
+    candidate_index_verified = None
+
+    # Support verifying either a bundle JSON (v2 or v3) or a candidate.json index read-only
+    if isinstance(parsed, dict) and parsed.get("schema_version") == 1 and isinstance(parsed.get("bundle"), dict) and "bundle_version" in parsed and "tweets" not in parsed:
+        cand_idx = parsed
+        cand_dir = target_path.resolve().parent
+        b_meta = cand_idx["bundle"]
+        br_meta = cand_idx.get("brief")
+        require(isinstance(b_meta, dict) and b_meta.get("path") == "bundle.json"
+                and isinstance(br_meta, dict) and br_meta.get("path") == "brief.md",
+                "invalid candidate.json layout")
+        bundle_bytes = read(cand_dir / "bundle.json", root=cand_dir)
+        brief_bytes_cand = read(cand_dir / "brief.md", root=cand_dir)
+        require(sha(bundle_bytes) == b_meta.get("sha256") and len(bundle_bytes) == b_meta.get("bytes"),
+                "candidate bundle.json hash/size mismatch")
+        require(sha(brief_bytes_cand) == br_meta.get("sha256") and len(brief_bytes_cand) == br_meta.get("bytes"),
+                "candidate brief.md hash/size mismatch")
+        raw = bundle_bytes
+        parsed = loads(raw)
+        require(isinstance(parsed, dict)
+                and parsed.get("bundle_version") == cand_idx.get("bundle_version") == 3
+                and parsed.get("profile") == cand_idx.get("profile")
+                and parsed.get("environment") == cand_idx.get("environment")
+                and parsed.get("release_id") == cand_idx.get("release_id")
+                and parsed.get("report_date") == cand_idx.get("report_date")
+                and parsed["audit"]["run_id"] == cand_idx.get("run_id")
+                and parsed["audit"]["contract_sha256"] == cand_idx.get("contract_sha256")
+                and parsed["verification"]["receipt_sha256"] == cand_idx.get("receipt_sha256"),
+                "candidate bundle/index identity mismatch")
+        if brief_path is None:
+            brief_path = cand_dir / "brief.md"
+        candidate_index_verified = True
+
+    bv = parsed.get("bundle_version") if isinstance(parsed, dict) else None
+    env_arg = m["environment"] if (args.manifest and bv == 3) else None
+    doc = pack.validate(parsed, profile=profile, date=args.date, environment=env_arg)
     if args.manifest:
         require(m["contract_sha256"] == doc["audit"]["contract_sha256"], "wrong policy")
-    result: dict[str, object] = dict(integrity=True, file_sha256=sha(raw), brief_hash_match=None, citations_verified=None)
-    if args.brief:
-        brief = read(args.brief)
+        if doc["bundle_version"] == 3:
+            require(doc["environment"] == m["environment"] and doc["release_id"] == m["release_id"],
+                    "wrong release/environment")
+    result: dict[str, object] = dict(
+        integrity=True,
+        bundle_version=doc["bundle_version"],
+        file_sha256=sha(raw),
+        brief_hash_match=None,
+        citations_verified=None,
+    )
+    if candidate_index_verified is not None:
+        result["candidate_index_verified"] = candidate_index_verified
+    if brief_path:
+        brief = read(brief_path)
         result["brief_hash_match"] = sha(brief) == doc["verification"]["brief_sha256"]
         try:
             stats = check(tools, doc, brief)
@@ -503,7 +552,7 @@ def _cmd_stage_page(args: argparse.Namespace, root: Path, run, manifest, manifes
     raw = read(args.source)
     parsed = loads(raw)
     require(isinstance(parsed, dict), "staged input must be a JSON object")
-    require(not os.path.lexists(root / "exports" / (args.run_id + ".json")), "run already sealed")
+    require(not os.path.lexists(root / "candidates" / args.run_id), "run already sealed")
     previous = None
     if any(state.iterdir()):
         previous = _verify_committed_state(state, work, manifest, manifest_sha, args.run_id, args.profile)
@@ -607,7 +656,8 @@ def _verify_committed_state(
                                             choices=current["choices"], pages=current["pages"],
                                             parent_identity=current["parent_identity"])
             and current["parent_identity"]["prev_cutoff"] == base_doc["prev"]
-            and current["parent_identity"]["last_export_sha256"] == base_doc["last"],
+            and current["parent_identity"]["parent_state_identity"] == base_doc["parent_identity"]
+            and current["parent_identity"]["parent_bundle_digest"] == base_doc["parent_bundle_digest"],
             "inconsistent committed snapshot, use new run")
     require(not os.path.lexists(state_dir / gen_dir_name / ".committing"),
             "uncertain current commit, preserve evidence and use new run")
@@ -637,6 +687,111 @@ def _next_generation_number(state_dir: Path, committed_gen: int) -> int:
         if m:
             highest = max(highest, int(m.group(1)))
     return highest + 1
+
+
+def _load_parent_inputs(args: argparse.Namespace, manifest: dict[str, object], pack):
+    """Load and strictly verify confirmed Route A parent_state (and paired parent_bundle/brief if supplied)."""
+    c = manifest["collection_contract"]
+    assert isinstance(c, dict)
+    parent_state = None
+    parent_bundle = None
+    if args.parent_state is not None:
+        raw_state = read(args.parent_state)
+        parent_state = pack.validate_parent_state(
+            loads(raw_state),
+            profile=args.profile,
+            environment=c["environment"],
+        )
+        lc = parent_state["last_confirmed"]
+        if lc is not None and not lc.get("summary_only", False):
+            require(args.parent_bundle is not None,
+                    "missing --parent-bundle for in-retention non-summary parent state")
+            if lc.get("brief_sha256") is not None:
+                require(args.parent_brief is not None,
+                        "missing --parent-brief for in-retention non-summary parent state")
+        if args.parent_bundle is not None:
+            require(lc is not None and not lc.get("summary_only", False),
+                    "unexpected --parent-bundle for initial or summary_only parent state")
+            raw_pb = read(args.parent_bundle)
+            require(sha(raw_pb) == lc["bundle_sha256"], "parent bundle SHA-256 mismatch against parent state")
+            pb_doc = loads(raw_pb)
+            bv = pb_doc.get("bundle_version") if isinstance(pb_doc, dict) else None
+            require(bv == lc["bundle_version"], "parent bundle version mismatch against parent state")
+            parent_bundle = pack.validate(
+                pb_doc,
+                profile=args.profile,
+                date=lc["report_date"],
+                environment=c["environment"] if bv == 3 else None,
+            )
+            if lc.get("run_id") is not None:
+                require(parent_bundle["audit"]["run_id"] == lc["run_id"], "parent bundle run_id mismatch")
+            if lc.get("contract_sha256") is not None:
+                require(parent_bundle["audit"]["contract_sha256"] == lc["contract_sha256"],
+                        "parent bundle contract_sha256 mismatch")
+        if args.parent_brief is not None:
+            require(lc is not None and not lc.get("summary_only", False) and lc.get("brief_sha256"),
+                    "unexpected --parent-brief for parent state")
+            raw_pbr = read(args.parent_brief)
+            require(sha(raw_pbr) == lc["brief_sha256"], "parent brief SHA-256 mismatch against parent state")
+    else:
+        require(args.parent_bundle is None and args.parent_brief is None,
+                "--parent-bundle and --parent-brief require --parent-state")
+    return parent_state, parent_bundle
+
+
+def _verify_existing_candidate(
+    cand_dir: Path,
+    *,
+    run_id: str,
+    profile: str,
+    environment: str,
+    release_id: str,
+    contract_sha256: str,
+    expected_brief_bytes: bytes,
+    expected_body_digest: str,
+    pack,
+) -> dict[str, object]:
+    """Verify an already-published candidate directory for exact idempotent readback."""
+    idx_path = _check_no_symlinks_under(cand_dir / "candidate.json", cand_dir)
+    require(idx_path.exists() and not idx_path.is_symlink(),
+            "incomplete or interrupted candidate directory without candidate.json; use new run")
+    idx = loads(read(idx_path, root=cand_dir, require_owner=True))
+    require(isinstance(idx, dict)
+            and idx.get("schema_version") == 1
+            and idx.get("bundle_version") == 3
+            and idx.get("profile") == profile
+            and idx.get("environment") == environment
+            and idx.get("release_id") == release_id
+            and idx.get("run_id") == run_id
+            and idx.get("contract_sha256") == contract_sha256,
+            "existing candidate index identity mismatch")
+    assert isinstance(idx, dict)
+    brief_path = _check_no_symlinks_under(cand_dir / "brief.md", cand_dir)
+    bundle_path = _check_no_symlinks_under(cand_dir / "bundle.json", cand_dir)
+    cand_brief_bytes = read(brief_path, root=cand_dir, require_owner=True)
+    cand_bundle_bytes = read(bundle_path, root=cand_dir, require_owner=True)
+    require(cand_brief_bytes == expected_brief_bytes,
+            "cannot overwrite existing candidate with different brief")
+    require(idx["brief"] == {"path": "brief.md", "sha256": sha(cand_brief_bytes), "bytes": len(cand_brief_bytes)}
+            and idx["bundle"] == {"path": "bundle.json", "sha256": sha(cand_bundle_bytes), "bytes": len(cand_bundle_bytes)},
+            "existing candidate file hash/size mismatch")
+    cand_doc = pack.validate(loads(cand_bundle_bytes), profile=profile, environment=environment)
+    require(cand_doc["verification"]["body_sha256"] == expected_body_digest
+            and cand_doc["verification"]["brief_sha256"] == sha(expected_brief_bytes)
+            and cand_doc["verification"]["receipt_sha256"] == idx.get("receipt_sha256"),
+            "existing candidate body/receipt mismatch")
+    receipt = cand_doc["verification"]
+    return dict(
+        idempotent=True,
+        candidate_dir=str(cand_dir),
+        candidate_index_path=str(idx_path),
+        path=str(bundle_path),
+        bundle_path=str(bundle_path),
+        brief_path=str(brief_path),
+        file_sha256=sha(cand_bundle_bytes),
+        delivery_status=idx["delivery_status"],
+        **receipt,
+    )
 
 
 def process(
@@ -676,14 +831,15 @@ def process(
         require(state_dir.is_dir() and not any(state_dir.iterdir()),
                 "interrupted first-generation state without current.json; preserve evidence and use new run")
 
-    exports = _check_no_symlinks_under(root / "exports", root)
-    _ensure_private_dir(exports, mode=0o700)
-    output = _check_no_symlinks_under(exports / (args.run_id + ".json"), exports)
-    require(not output.exists() and not output.is_symlink(), "run already sealed")
+    candidates_root = _check_no_symlinks_under(root / "candidates", root)
+    _ensure_private_dir(candidates_root, mode=0o700)
+    cand_dir = _check_no_symlinks_under(candidates_root / args.run_id, candidates_root)
+    if not sealing:
+        require(not os.path.lexists(cand_dir), "run already sealed")
 
-    last = run.history(exports, args.profile, read)
+    parent_state, parent_bundle = _load_parent_inputs(args, manifest, pack)
     prev_eval = {"choices": committed["choices"]} if committed is not None else None
-    body, fixed, choices = run.evaluate(args, work, manifest, lib, last, prev_eval)
+    body, fixed, choices = run.evaluate(args, work, manifest, lib, parent_state, parent_bundle, prev_eval)
 
     # Verify immutable first-gen baseline and append-only frozen pages
     current_pages = {
@@ -725,8 +881,8 @@ def process(
         digest_bytes = run.reader(body, args, lib).encode("utf-8")
         parent_identity = {
             "prev_cutoff": args.prev_cutoff,
-            "last_export_run_id": last["audit"]["run_id"] if last else None,
-            "last_export_sha256": digest(last),
+            "parent_state_identity": fixed["parent_identity"],
+            "parent_bundle_digest": fixed["parent_bundle_digest"],
         }
         snapshot_doc = {
             "parent_identity": parent_identity,
@@ -800,17 +956,81 @@ def process(
             and current_pages == committed["pages"],
             "inputs changed, preview again")
     brief = read(args.brief)
-    receipt = dict(check(tools, body, brief), citations_verified=True, checker_version="xwire-2",
+
+    # Idempotent readback if this exact run_id was already sealed identically
+    if os.path.lexists(cand_dir):
+        require(cand_dir.is_dir() and not cand_dir.is_symlink(), "unsafe existing candidate dir")
+        idem = _verify_existing_candidate(
+            cand_dir,
+            run_id=args.run_id,
+            profile=args.profile,
+            environment=c["environment"],
+            release_id=c["release_id"],
+            contract_sha256=manifest["contract_sha256"],
+            expected_brief_bytes=brief,
+            expected_body_digest=body_dig,
+            pack=pack,
+        )
+        print(json.dumps(idem, ensure_ascii=False))
+        return
+
+    receipt = dict(check(tools, body, brief), citations_verified=True, checker_version="xwire-3",
                    brief_sha256=sha(brief), body_sha256=body_dig)
     body["verification"] = dict(receipt, receipt_sha256=digest(receipt))
-    pack.validate(body, profile=args.profile)
-    run.guard(last, body)
+    pack.validate(body, profile=args.profile, environment=c["environment"])
+    run.guard(parent_bundle, body)
     rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest, verified=args.verified)
     require(rechecked_m == manifest and rechecked_sha == manifest_sha, "manifest changed")
-    raw = json.dumps(body, ensure_ascii=False, sort_keys=True)
-    raw_bytes = raw.encode("utf-8")
-    atomic_write_bytes(output, raw_bytes, mode=0o600)
-    print(json.dumps(dict(path=str(output), file_sha256=sha(raw_bytes), **receipt)))
+
+    raw_bundle = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    cand_dir.mkdir(mode=0o700, exist_ok=False)
+    fsync_dir(candidates_root)
+
+    brief_out = cand_dir / "brief.md"
+    bundle_out = cand_dir / "bundle.json"
+    idx_out = cand_dir / "candidate.json"
+
+    brief_sha = write_readonly_exclusive(brief_out, brief, mode=0o400)
+    bundle_sha = write_readonly_exclusive(bundle_out, raw_bundle, mode=0o400)
+
+    delivery_status = {
+        "candidate_sealed": True,
+        "transferred": False,
+        "mac_received": False,
+        "wiki_delivered": False,
+        "chat_notified": False,
+    }
+    candidate_index = {
+        "schema_version": 1,
+        "bundle_version": 3,
+        "profile": args.profile,
+        "environment": c["environment"],
+        "release_id": c["release_id"],
+        "run_id": args.run_id,
+        "report_date": body["report_date"],
+        "cutoff_bj": body["cutoff_bj"],
+        "contract_sha256": manifest["contract_sha256"],
+        "parent_identity": body["audit"]["parent_identity"],
+        "brief": {"path": "brief.md", "sha256": brief_sha, "bytes": len(brief)},
+        "bundle": {"path": "bundle.json", "sha256": bundle_sha, "bytes": len(raw_bundle)},
+        "receipt_sha256": body["verification"]["receipt_sha256"],
+        "delivery_status": delivery_status,
+    }
+    idx_bytes = (json.dumps(candidate_index, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    # Publish candidate.json LAST so partial/crashed candidate dirs are never mistaken for complete.
+    atomic_write_bytes(idx_out, idx_bytes, mode=0o600)
+
+    print(json.dumps(dict(
+        idempotent=False,
+        candidate_dir=str(cand_dir),
+        candidate_index_path=str(idx_out),
+        path=str(bundle_out),
+        bundle_path=str(bundle_out),
+        brief_path=str(brief_out),
+        file_sha256=bundle_sha,
+        delivery_status=delivery_status,
+        **receipt,
+    ), ensure_ascii=False))
 
 
 def main(argv: list[str] | None = None, *, verified=None) -> int:
@@ -836,6 +1056,12 @@ def main(argv: list[str] | None = None, *, verified=None) -> int:
             p.add_argument("--start", required=True)
             p.add_argument("--end", required=True)
             p.add_argument("--prev-cutoff", help="RFC3339, first, or unknown", default="unknown")
+            p.add_argument("--parent-state", type=Path, default=None,
+                           help="Confirmed Mac parent state.json fixture")
+            p.add_argument("--parent-bundle", type=Path, default=None,
+                           help="Verified parent bundle JSON matching parent state")
+            p.add_argument("--parent-brief", type=Path, default=None,
+                           help="Optional verified parent brief Markdown matching parent state")
             p.add_argument("--heavy-authors", default="")
     check_argv = sys.argv if argv is None else argv
     if any(a.split("=")[0] == "--export-bundle" for a in check_argv):

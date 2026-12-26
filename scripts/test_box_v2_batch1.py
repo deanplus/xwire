@@ -535,11 +535,11 @@ runpy.run_path(script, run_name='__main__')
         run_cli("init-run", ["--run-id", "run_corrupt_ptr"])
         run_cli("stage-page", ["--run-id", "run_corrupt_ptr", "--relpath", rel_list, "--source", str(src_list)])
         pc = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(), "--end", END.isoformat(),
-                                 "--prev-cutoff", END.isoformat()])
+                                 "--prev-cutoff", "first"])
         pointer = Path(pc["current_path"])
         saved = json.loads(pointer.read_bytes())
         opts = ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(), "--end", END.isoformat(),
-                "--prev-cutoff", END.isoformat()]
+                "--prev-cutoff", "first"]
         for change in (dict(generation=7), dict(parent_identity={}), dict(choices={"by_ids": ["99"]}),
                        dict(body_digest="0"*64), dict(pages={"list/fake": "0"*64})):
             _write_json(pointer, {**saved, **change})
@@ -552,13 +552,13 @@ runpy.run_path(script, run_name='__main__')
         # Relax baseline mode to 0600 -> must fail closed!
         os.chmod(pc["baseline_path"], 0o600)
         err_mode = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(),
-                                       "--end", END.isoformat(), "--prev-cutoff", END.isoformat()], ok=False)
+                                       "--end", END.isoformat(), "--prev-cutoff", "first"], ok=False)
         self.assertIn("permission or owner altered", err_mode)
         os.chmod(pc["baseline_path"], 0o400)
         # Truncate current.json -> must fail closed!
         Path(pc["current_path"]).write_text("{CORRUPT", encoding="utf-8")
         err_ptr = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(),
-                                      "--end", END.isoformat(), "--prev-cutoff", END.isoformat()], ok=False)
+                                      "--end", END.isoformat(), "--prev-cutoff", "first"], ok=False)
         self.assertTrue(bool(err_ptr))
         # Simulate loss of a previously initialized lock, never replace it.
         lock_path.rename(base / "lost.lock")

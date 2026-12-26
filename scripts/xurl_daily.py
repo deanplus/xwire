@@ -1924,17 +1924,174 @@ def _extract_authors_from_json_obj(
             }
 
 
-def _seed_pack(path, *, profile=None, auto=True):
+def _load_managed_pack_policy(
+    cfg: dict[str, Any] | None,
+    new_d: Path | None,
+) -> dict[str, Any]:
+    """Resolve explicit Route A managed pack policy for a profile/directory (fail-closed on marker/state mismatch)."""
+    pname = str((cfg or {}).get("name") or "")
+    cutover = (cfg or {}).get("managed_cutover_date")
+    menv = (cfg or {}).get("managed_environment")
+    state_raw = (cfg or {}).get("managed_state_file")
+    marker_path = (new_d / ".xwire-managed.json") if (new_d is not None and new_d.exists()) else None
+    has_marker = marker_path is not None and (marker_path.exists() or marker_path.is_symlink())
+
+    marker_cutover: str | None = None
+    marker_error: str | None = None
+    if has_marker and marker_path is not None:
+        if marker_path.is_symlink() or not marker_path.is_file():
+            marker_error = "managed marker is not a regular file"
+        else:
+            try:
+                mdoc = xwire_bundle.loads(marker_path.read_bytes())
+                if not isinstance(mdoc, dict) or mdoc.get("managed") is not True:
+                    marker_error = "invalid managed marker payload"
+                else:
+                    if mdoc.get("profile") and pname and mdoc.get("profile") != pname:
+                        marker_error = f"managed marker profile mismatch ({mdoc.get('profile')!r} != {pname!r})"
+                    elif isinstance(mdoc.get("cutover_date"), str):
+                        marker_cutover = mdoc["cutover_date"]
+            except Exception as exc:
+                marker_error = f"corrupt managed marker: {exc}"
+
+    is_managed = bool(cutover or menv or state_raw or has_marker)
+    if not is_managed:
+        return {"managed": False, "error": None, "cutover_date": None, "environment": None, "state": None, "profile": pname}
+
+    eff_cutover = cutover or marker_cutover
+    if marker_error:
+        return {"managed": True, "error": marker_error, "cutover_date": eff_cutover, "environment": menv, "state": None, "profile": pname}
+    if not pname:
+        return {"managed": True, "error": "unknown profile for managed pack import", "cutover_date": eff_cutover, "environment": menv, "state": None, "profile": pname}
+    if not (cutover and menv and state_raw):
+        return {
+            "managed": True,
+            "error": "managed marker present without complete managed_cutover_date/managed_environment/managed_state_file config",
+            "cutover_date": eff_cutover,
+            "environment": menv,
+            "state": None,
+            "profile": pname,
+        }
+    state_path = Path(state_raw)
+    if state_path.is_symlink() or not state_path.is_file():
+        return {
+            "managed": True,
+            "error": f"managed state.json missing or unsafe: {state_path}",
+            "cutover_date": cutover,
+            "environment": menv,
+            "state": None,
+            "profile": pname,
+        }
+    try:
+        state_doc = xwire_bundle.validate_parent_state(
+            xwire_bundle.loads(state_path.read_bytes()),
+            profile=pname,
+            environment=menv,
+        )
+    except Exception as exc:
+        return {
+            "managed": True,
+            "error": f"invalid managed state.json: {exc}",
+            "cutover_date": cutover,
+            "environment": menv,
+            "state": None,
+            "profile": pname,
+        }
+    if state_doc.get("cutover_date") is not None and state_doc["cutover_date"] != cutover:
+        return {
+            "managed": True,
+            "error": f"managed state cutover_date mismatch ({state_doc['cutover_date']} != {cutover})",
+            "cutover_date": cutover,
+            "environment": menv,
+            "state": None,
+            "profile": pname,
+        }
+    return {
+        "managed": True,
+        "error": None,
+        "cutover_date": cutover,
+        "environment": menv,
+        "state": state_doc,
+        "profile": pname,
+    }
+
+
+def _seed_pack(
+    path: Path,
+    *,
+    profile: str | None = None,
+    auto: bool = True,
+    managed_policy: dict[str, Any] | None = None,
+    managed_policies_by_profile: dict[str, dict[str, Any]] | None = None,
+    today_bj: dt.date | None = None,
+):
     if path.is_symlink() or not path.is_file() or (auto and path.parent.is_symlink()):
         raise ValueError("not a regular pack")
+    if "candidates" in path.parts:
+        raise ValueError("uncommitted candidate directory cannot be imported")
     if auto:
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", path.name):
             return None
         dt.date.fromisoformat(path.stem)
-    obj = xwire_bundle.loads(path.read_bytes())
-    if isinstance(obj, dict) and xwire_bundle.MARKERS.intersection(obj):
+    raw_bytes = path.read_bytes()
+    obj = xwire_bundle.loads(raw_bytes)
+    is_bundle = isinstance(obj, dict) and bool(xwire_bundle.MARKERS.intersection(obj))
+
+    # Resolve managed policy for explicit --from-file as well as directory scans
+    eff_policy = managed_policy
+    if eff_policy is None and managed_policies_by_profile and isinstance(obj, dict):
+        obj_prof = obj.get("profile")
+        if isinstance(obj_prof, str) and obj_prof in managed_policies_by_profile:
+            eff_policy = managed_policies_by_profile[obj_prof]
+
+    if is_bundle:
+        bv = obj.get("bundle_version")
+        if bv == 3 or "delivery_status" in obj or "candidate_sealed" in obj:
+            if not eff_policy or not eff_policy.get("managed"):
+                raise ValueError("v3 bundle import requires confirmed managed state.json")
+            if eff_policy.get("error") or eff_policy.get("state") is None:
+                raise ValueError(f"managed control state unavailable: {eff_policy.get('error')}")
+            xwire_bundle.verify_managed_pack_against_state(
+                raw_bytes,
+                obj,
+                eff_policy["state"],
+                report_date=path.stem if auto else None,
+                today_bj=today_bj,
+            )
+            return {"tweets": obj["tweets"]}
+        if bv == 2:
+            xwire_bundle.validate(obj, profile=profile, date=path.stem if auto else None)
+            if eff_policy and eff_policy.get("managed"):
+                cut = eff_policy.get("cutover_date")
+                if eff_policy.get("error") or (cut is not None and obj["report_date"] >= cut):
+                    if eff_policy.get("error") or eff_policy.get("state") is None:
+                        raise ValueError(f"managed control state unavailable: {eff_policy.get('error')}")
+                    xwire_bundle.verify_managed_pack_against_state(
+                        raw_bytes,
+                        obj,
+                        eff_policy["state"],
+                        report_date=path.stem if auto else None,
+                        today_bj=today_bj,
+                    )
+            return {"tweets": obj["tweets"]}
+        # Unknown version or partial markers: fail closed, never fall back to legacy
         xwire_bundle.validate(obj, profile=profile, date=path.stem if auto else None)
         return {"tweets": obj["tweets"]}
+
+    # Non-bundle (legacy v1 pack or explicit plain JSON)
+    if eff_policy and eff_policy.get("managed"):
+        cut = eff_policy.get("cutover_date")
+        is_date_name = bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", path.name))
+        obj_date = obj.get("report_date") if isinstance(obj, dict) else None
+        cand_date = path.stem if (auto or is_date_name) else (obj_date if isinstance(obj_date, str) else None)
+        if auto:
+            if eff_policy.get("error"):
+                raise ValueError(f"managed control state unavailable: {eff_policy.get('error')}")
+            if cut is not None and cand_date is not None and cand_date >= cut:
+                raise ValueError(f"legacy/unmarked pack rejected on managed date {cand_date} (>= {cut})")
+        elif cand_date is not None and cut is not None and cand_date >= cut and isinstance(obj, dict) and "report_date" in obj:
+            raise ValueError(f"explicit legacy pack rejected on managed date {cand_date} (>= {cut})")
+
     if auto and isinstance(obj, dict):
         if ((profile is not None and obj.get("profile", profile) != profile)
                 or obj.get("report_date", path.stem) != path.stem
@@ -1952,13 +2109,33 @@ def collect_authors_from_local_packs(
     profile: dict[str, Any] | None = None,
     extra_profiles: list[dict[str, Any]] | None = None,
     include_default_packs: bool | None = None,
+    today_bj: dt.date | None = None,
 ) -> dict[str, dict[str, str]]:
     """Collect free `author_id -> username` mappings from profile grok-packs, read-only legacy fallback, and extra files."""
     collected: dict[str, dict[str, str]] = {}
-    now_iso = dt.datetime.now(TZ_BJ).isoformat(timespec="seconds")
+    now_bj_dt = _now_bj()
+    now_iso = now_bj_dt.isoformat(timespec="seconds")
+    eff_today_bj = today_bj if today_bj is not None else now_bj_dt.date()
     scan_data_root = data_root if data_root is not None else DATA_ROOT
 
-    dir_pairs: list[tuple[Path | None, Path | None, str]] = []
+    dir_pairs: list[tuple[Path | None, Path | None, str, dict[str, Any] | None]] = []
+    policies_by_profile: dict[str, dict[str, Any]] = {}
+    profiles_for_policy: list[dict[str, Any]] = []
+    if profile is not None:
+        profiles_for_policy.append(profile)
+    if extra_profiles:
+        profiles_for_policy.extend(extra_profiles)
+    for cfg in profiles_for_policy:
+        pname = str(cfg.get("name") or "")
+        new_d_pol = (
+            Path(cfg["grok_pack_dir"])
+            if cfg.get("grok_pack_dir")
+            else (scan_data_root / "grok-packs" / pname if (scan_data_root is not None and pname) else None)
+        )
+        mpol = _load_managed_pack_policy(cfg, new_d_pol)
+        if pname and (pname not in policies_by_profile or mpol["managed"]):
+            policies_by_profile[pname] = mpol
+
     if include_default_packs is False or (
         include_default_packs is None
         and wiki_root is None
@@ -2012,19 +2189,28 @@ def collect_authors_from_local_packs(
                 )
                 if key not in seen_pair_keys:
                     seen_pair_keys.add(key)
-                    dir_pairs.append((new_d, leg_d, pname))
+                    dir_pairs.append((new_d, leg_d, pname, cfg))
+                mpol = _load_managed_pack_policy(cfg, new_d)
+                if pname and (pname not in policies_by_profile or mpol["managed"]):
+                    policies_by_profile[pname] = mpol
         else:
             if scan_data_root is not None:
                 for rel_new, rel_old in (("grok-packs/crypto", "tmp/grok-crypto"), ("grok-packs/ai", "tmp/grok-ai")):
-                    dir_pairs.append((scan_data_root / rel_new, (wiki_root / rel_old) if wiki_root is not None else None, Path(rel_new).name))
+                    dir_pairs.append((scan_data_root / rel_new, (wiki_root / rel_old) if wiki_root is not None else None, Path(rel_new).name, None))
             elif wiki_root is not None:
                 for rel_old in ("tmp/grok-crypto", "tmp/grok-ai"):
-                    dir_pairs.append((None, wiki_root / rel_old, rel_old.split("-")[-1]))
+                    dir_pairs.append((None, wiki_root / rel_old, rel_old.split("-")[-1], None))
 
-    # 1. Scan new DATA_ROOT packs first; record filenames so legacy packs only fill missing batches.
+    # 1. Scan new DATA_ROOT packs first; record filenames so legacy packs only fill missing pre-cutover batches.
     batch_names_by_new_dir: dict[Path, set[str]] = {}
-    new_batches_by_pair: list[tuple[Path | None, set[str], str]] = []
-    for new_d, leg_d, pname in dir_pairs:
+    new_batches_by_pair: list[tuple[Path | None, set[str], str, dict[str, Any]]] = []
+    for new_d, leg_d, pname, cfg in dir_pairs:
+        mpol = _load_managed_pack_policy(cfg, new_d)
+        if mpol["managed"] and mpol["error"]:
+            print(
+                f"[WARN] Halting managed pack import for profile {pname or 'unknown'}: {mpol['error']}",
+                file=sys.stderr,
+            )
         batch_names: set[str] = set()
         if new_d is not None and new_d.exists():
             r_new = new_d.resolve()
@@ -2034,17 +2220,22 @@ def collect_authors_from_local_packs(
                 for p in sorted(new_d.glob("*.json")):
                     batch_names.add(p.name)
                     try:
-                        obj = _seed_pack(p, profile=pname or None)
+                        obj = _seed_pack(
+                            p,
+                            profile=pname or None,
+                            managed_policy=mpol,
+                            today_bj=eff_today_bj,
+                        )
                     except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
                         print(f"[WARN] Ignoring author pack {p.name}: {exc}", file=sys.stderr)
                         continue
                     _extract_authors_from_json_obj(obj, collected, now_iso)
                 batch_names_by_new_dir[r_new] = batch_names
-        new_batches_by_pair.append((leg_d, batch_names, pname))
+        new_batches_by_pair.append((leg_d, batch_names, pname, mpol))
 
-    # 2. Read-only legacy fallback: only for batches absent in new dir, and never overwrite new-pack authors.
+    # 2. Read-only legacy fallback: strictly forbidden for managed dates or errored managed chains.
     seen_leg_dirs: set[Path] = set()
-    for leg_d, new_batch_names, pname in new_batches_by_pair:
+    for leg_d, new_batch_names, pname, mpol in new_batches_by_pair:
         if leg_d is None or not leg_d.exists():
             continue
         r_leg = leg_d.resolve()
@@ -2054,8 +2245,26 @@ def collect_authors_from_local_packs(
         for p in sorted(leg_d.glob("*.json")):
             if p.name in new_batch_names:
                 continue
+            if mpol["managed"]:
+                if mpol["error"]:
+                    print(
+                        f"[WARN] Skipping legacy fallback {p.name} for managed profile {pname or 'unknown'}: {mpol['error']}",
+                        file=sys.stderr,
+                    )
+                    continue
+                if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", p.name) and p.stem >= str(mpol["cutover_date"]):
+                    print(
+                        f"[WARN] Rejecting legacy fallback {p.name} on managed date (>= {mpol['cutover_date']})",
+                        file=sys.stderr,
+                    )
+                    continue
             try:
-                obj = _seed_pack(p, profile=pname or None)
+                obj = _seed_pack(
+                    p,
+                    profile=pname or None,
+                    managed_policy=mpol,
+                    today_bj=eff_today_bj,
+                )
             except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
                 print(f"[WARN] Ignoring legacy author pack {p.name}: {exc}", file=sys.stderr)
                 continue
@@ -2065,10 +2274,22 @@ def collect_authors_from_local_packs(
                 if aid not in collected:
                     collected[aid] = entry
 
-    # 3. Explicit --from-file extras
+    # 3. Explicit --from-file extras (v3 / managed packs still enforced; plain non-pack JSON preserved)
+    single_policy = (
+        policies_by_profile.get(str(profile.get("name") or ""))
+        if profile is not None
+        else (next(iter(policies_by_profile.values())) if len(policies_by_profile) == 1 else None)
+    )
     for ef in extra_files or []:
         try:
-            obj = _seed_pack(ef, auto=False)
+            obj = _seed_pack(
+                ef,
+                profile=str(profile.get("name") or "") or None if profile is not None else None,
+                auto=False,
+                managed_policy=single_policy if (profile is not None and single_policy and single_policy.get("managed")) else None,
+                managed_policies_by_profile=policies_by_profile,
+                today_bj=eff_today_bj,
+            )
         except Exception as exc:
             if strict_extra:
                 sys.exit(f"Failed to read author seed file {ef}: {exc}")

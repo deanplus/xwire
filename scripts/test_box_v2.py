@@ -1,4 +1,4 @@
-"""Isolated clean-profile B3, Box, and offline Mac round trips."""
+"""Isolated clean-profile B3, Box, and offline Mac round trips (v3 candidate seal + parent state)."""
 import datetime as dt
 import hashlib
 import json
@@ -10,6 +10,7 @@ import unittest
 
 import yaml
 import render_prompt
+import xwire_bundle as bundle
 import xwire_config as config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,112 @@ def write(file, obj):
     file.parent.mkdir(exist_ok=True, parents=True)
     file.write_text(json.dumps(obj))
     return file
+
+
+def make_parent_state(
+    path,
+    *,
+    profile="example_ai",
+    environment="shadow",
+    release_id="r1",
+    revision=1,
+    bundle_path=None,
+    brief_path=None,
+    effective_cutoff=None,
+    report_date=None,
+    sequence=1,
+    contract_sha256=None,
+    summary_only=False,
+    active_gaps=None,
+    expired_gaps=None,
+    history_warnings=None,
+    initial_mode=None,
+):
+    if revision == 0:
+        state = {
+            "schema_version": 1,
+            "protocol_version": 3,
+            "profile": profile,
+            "environment": environment,
+            "current_release_id": release_id,
+            "revision": 0,
+            "initial_mode": initial_mode or "first",
+            "last_confirmed": None,
+            "active_gaps": list(active_gaps or []),
+            "expired_gaps": list(expired_gaps or []),
+            "history_warnings": list(history_warnings or []),
+            "managed_dates": {},
+        }
+    else:
+        b_sha = None
+        b_bytes = None
+        b_ver = 3
+        run_id = "prior_run"
+        if bundle_path is not None:
+            raw_b = Path(bundle_path).read_bytes()
+            b_doc = json.loads(raw_b)
+            b_sha = hashlib.sha256(raw_b).hexdigest()
+            b_bytes = len(raw_b)
+            b_ver = b_doc["bundle_version"]
+            run_id = b_doc["audit"]["run_id"]
+            effective_cutoff = b_doc["coverage_detail"]["effective_cutoff"] if effective_cutoff is None else effective_cutoff
+            report_date = b_doc["report_date"] if report_date is None else report_date
+            sequence = b_doc["audit"]["sequence"]
+            contract_sha256 = b_doc["audit"]["contract_sha256"]
+            if active_gaps is None and "active_gaps" in b_doc["coverage_detail"]:
+                active_gaps = b_doc["coverage_detail"]["active_gaps"]
+            if expired_gaps is None and "expired_gaps" in b_doc["coverage_detail"]:
+                expired_gaps = b_doc["coverage_detail"]["expired_gaps"]
+            if history_warnings is None and "history_warnings" in b_doc["coverage_detail"]:
+                history_warnings = b_doc["coverage_detail"]["history_warnings"]
+        br_sha = hashlib.sha256(Path(brief_path).read_bytes()).hexdigest() if brief_path is not None else None
+        state = {
+            "schema_version": 1,
+            "protocol_version": 3,
+            "profile": profile,
+            "environment": environment,
+            "current_release_id": release_id,
+            "revision": revision,
+            "last_confirmed": {
+                "run_id": run_id,
+                "report_date": report_date or "2026-12-25",
+                "sequence": sequence,
+                "effective_cutoff": effective_cutoff,
+                "contract_sha256": contract_sha256,
+                "bundle_version": None if summary_only else b_ver,
+                "bundle_sha256": None if summary_only else b_sha,
+                "brief_sha256": None if summary_only else br_sha,
+                "summary_only": summary_only,
+            },
+            "active_gaps": list(active_gaps or []),
+            "expired_gaps": list(expired_gaps or []),
+            "history_warnings": list(history_warnings or []),
+            "managed_dates": (
+                {
+                    report_date: {
+                        "delivery_id": f"del_{run_id}",
+                        "run_id": run_id,
+                        "bundle_version": b_ver,
+                        "bundle_sha256": b_sha,
+                        "bundle_bytes": b_bytes,
+                        "brief_sha256": br_sha,
+                        "brief_bytes": len(Path(brief_path).read_bytes()) if brief_path else 0,
+                        "received_confirmed": True,
+                        "pack_delivery_confirmed": True,
+                        "wiki_delivery_confirmed": False,
+                        "chat_delivery_confirmed": False,
+                        "expired": False,
+                    }
+                }
+                if (bundle_path is not None and not summary_only and report_date)
+                else {}
+            ),
+        }
+    state["data_parent_identity"] = {
+        "revision": state["revision"],
+        "data_state_sha256": bundle.compute_data_state_sha256(state),
+    }
+    return write(path, state)
 
 
 class V2Box(unittest.TestCase):
@@ -65,14 +172,22 @@ class V2Box(unittest.TestCase):
         self.brief.write_text("")
         self.new("sample")
 
-    def new(self, name, prev="first"):
+    def new(self, name, prev="first", *, parent_state=None, parent_bundle=None, parent_brief=None,
+            start=START, end=END):
         self.work = self.base / "runs" / name
         subprocess.run([*self.launch, "init-run", "--manifest", str(self.manifest), "--profile", "example_ai",
                         "--run-id", name], capture_output=True, check=True)
         self.state = self.base / "state" / name
-        self.out = self.base / "exports" / (name + ".json")
+        self.cand_dir = self.base / "candidates" / name
+        self.out = self.cand_dir / "bundle.json"
         self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", name,
-                     "--start", START.isoformat(), "--end", END.isoformat(), "--prev-cutoff", prev]
+                     "--start", start.isoformat(), "--end", end.isoformat(), "--prev-cutoff", prev]
+        if parent_state is not None:
+            self.opts.extend(["--parent-state", str(parent_state)])
+        if parent_bundle is not None:
+            self.opts.extend(["--parent-bundle", str(parent_bundle)])
+        if parent_brief is not None:
+            self.opts.extend(["--parent-brief", str(parent_brief)])
 
     def page(self, folder, rows, start=START, end=END, num=1, **meta):
         file = self.work / folder / f"{start:%Y%m%dT%H%M%SZ}_{end:%Y%m%dT%H%M%SZ}_p{num}.json"
@@ -106,20 +221,34 @@ class V2Box(unittest.TestCase):
         # Overwriting an already-frozen page must be rejected (append-only invariant)
         self.page("site/main_search", [], query=self.query)
         self.invoke("preview", False)
-        # Clean run with matching query -> met -> seal
+        # Clean run with matching query -> met -> seal candidate
         self.new("clean_empty")
         self.page("list", [])
         self.page("site/main_search", [], query=self.query)
         self.invoke("seal", False)
         detail = self.invoke("preview")
         self.assertEqual(detail["plan_status"], "met")
+        self.assertTrue(detail["list_explicit_empty"])
         self.assertTrue(Path(detail["digest_path"]).is_file())
         self.assertTrue(Path(detail["summary_path"]).is_file())
         self.assertTrue(Path(detail["current_path"]).is_file())
-        self.invoke("seal")
+        sealed = self.invoke("seal")
+        self.assertFalse(sealed["idempotent"])
         self.assertEqual(json.loads(self.out.read_bytes())["run_status"], "empty")
+        self.assertEqual(json.loads(self.out.read_bytes())["bundle_version"], 3)
+        # Idempotent re-seal with identical brief succeeds; different brief fails closed
+        self.assertTrue(self.invoke("seal")["idempotent"])
+        self.brief.write_text("changed brief")
         self.invoke("seal", False)
-        self.new("again", END.isoformat())
+        self.brief.write_text("")
+        # Continuation requires confirmed parent state
+        pstate = make_parent_state(
+            self.root / "pstate_empty.json",
+            bundle_path=self.out,
+            brief_path=self.cand_dir / "brief.md",
+        )
+        self.new("again", END.isoformat(), parent_state=pstate,
+                 parent_bundle=self.out, parent_brief=self.cand_dir / "brief.md")
         self.page("list", [])
         self.invoke("preview")
         self.invoke("seal", False)
@@ -141,7 +270,13 @@ class V2Box(unittest.TestCase):
     def test_gap_sample_receipt_and_replay(self):
         self.setup_box(hourly=True)
         prev = START - dt.timedelta(minutes=95)
-        self.opts[-1] = prev.isoformat()
+        pstate = make_parent_state(
+            self.root / "pstate_gap.json",
+            effective_cutoff=prev.isoformat(),
+            report_date="2026-12-25",
+            summary_only=True,
+        )
+        self.new("gap_run", prev.isoformat(), parent_state=pstate)
         self.page("list", [tweet(i) for i in range(1, 21)], next_token="secret")
         self.page("list", [tweet(i) for i in range(21, 32)], num=2, pagination_token="secret")
         self.page("gap", [tweet(32, prev), tweet(33, prev)], prev, START)
@@ -181,6 +316,7 @@ class V2Box(unittest.TestCase):
             self.assertFalse(self.invoke("verify", False, args)["citations_verified"])
         doc = json.loads(self.out.read_text())
         doc["evidence_tweets"].pop()
+        self.out.chmod(0o600)
         write(self.out, doc)
         self.invoke("verify", False)
 
@@ -196,7 +332,6 @@ class V2Box(unittest.TestCase):
         self.invoke("preview")
         self.page("site/hot_1", [tweet(1)], next_token="later")
         self.assertEqual(self.invoke("preview")["plan_status"], "partial")
-        # Wrong pagination_token produces partial; overwriting frozen page fails -> test bad token in isolated run
         self.page("site/hot_1", [tweet(2)], num=2, pagination_token="later")
         write(self.work / "tasks.json", {})
         self.invoke("preview", False)
@@ -206,7 +341,10 @@ class V2Box(unittest.TestCase):
         result = self.invoke("seal")
         self.assertEqual((result["unique_status_ids"], result["total_status_links"]), (62, 91))
         # Separate run verifies bad pagination_token stays partial
-        self.new("hot_bad_cursor", END.isoformat())
+        pstate = make_parent_state(self.root / "pstate_hot.json", bundle_path=self.out,
+                                   brief_path=self.cand_dir / "brief.md")
+        self.new("hot_bad_cursor", END.isoformat(), parent_state=pstate,
+                 parent_bundle=self.out, parent_brief=self.cand_dir / "brief.md")
         self.page("list", [tweet(1)])
         write(self.work / "tasks.json", d)
         self.invoke("preview")
@@ -241,8 +379,6 @@ class V2Box(unittest.TestCase):
 
     def test_filtered_items_punct_links_verify_profile_and_sameday_shift(self):
         self.setup_box()
-        # 1) Normal filtered reply/out-of-window item in a page with valid tweets must NOT fail met,
-        #    while an all-filtered page must NOT be treated as a valid empty page.
         new_start = START + dt.timedelta(hours=1)
         new_end = END + dt.timedelta(hours=1)
         reply = dict(tweet(99, new_start), referenced_tweets=[{"type": "replied_to", "id": "1"}])
@@ -261,17 +397,16 @@ class V2Box(unittest.TestCase):
         self.invoke("preview")
         write(self.work / "by_ids/b_p1.json", dict(data=[tweet(4, START)]))
         self.assertEqual(self.invoke("preview")["plan_status"], "met")
-        # 2) Brief with /api/v1/status prose and Chinese punctuation around canonical X links passes seal & verify.
         self.brief.write_text("接口 GET /api/v1/status 正常；详见“https://x.com/alice/status/1”与 https://x.com/alice/status/2：完")
         self.invoke("seal")
-        # 3) verify rejects conflicting --manifest + --profile, and accepts matching --manifest + --profile
+        first_bundle, first_brief = self.out, self.cand_dir / "brief.md"
         self.invoke("verify", False, extra=["--manifest", str(self.manifest), "--profile", "wrong_profile"])
         self.assertTrue(self.invoke("verify", True, extra=["--manifest", str(self.manifest),
                                                            "--profile", "example_ai", "--brief", str(self.brief)])["citations_verified"])
-        # 4) Same-day cutoff shift: old in-window by_ids tweet (4) moved out of new main window into evidence_tweets passes guard.
-        self.new("shift", END.isoformat())
-        self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", "shift",
-                     "--start", new_start.isoformat(), "--end", new_end.isoformat(), "--prev-cutoff", END.isoformat()]
+        # Same-day cutoff shift via confirmed parent state
+        pstate1 = make_parent_state(self.root / "pstate_shift1.json", bundle_path=first_bundle, brief_path=first_brief)
+        self.new("shift", END.isoformat(), parent_state=pstate1, parent_bundle=first_bundle,
+                 parent_brief=first_brief, start=new_start, end=new_end)
         self.page("list", [tweet(1, new_start), tweet(3, new_start)], start=new_start, end=new_end)
         self.page("site/main_search", [tweet(2, new_start)], start=new_start, end=new_end)
         write(self.work / "tasks.json", dict(by_ids=["4"]))
@@ -280,22 +415,24 @@ class V2Box(unittest.TestCase):
         self.assertEqual(self.invoke("preview")["plan_status"], "met")
         self.brief.write_text("https://x.com/alice/status/1\nhttps://x.com/alice/status/2\nhttps://x.com/alice/status/3\nhttps://x.com/alice/status/4")
         self.invoke("seal")
+        shift_bundle, shift_brief = self.out, self.cand_dir / "brief.md"
 
-        doc = json.loads(self.out.read_bytes())
+        doc = json.loads(shift_bundle.read_bytes())
         moved = next(r for r in doc["evidence_tweets"] if r["id"] == "4")
         self.assertEqual(set(moved["sources"]), {"by_ids", "list"})
         self.assertNotIn("4", doc["coverage_detail"]["tasks"][0]["ids"])
-        # Installed Box layout (releases/r1/scripts/process_x_pages.py + tools/check_*.py) supports bootstrapped verify.
-        installed = subprocess.run([*self.launch, "verify", str(self.out),
-                                    "--manifest", str(self.manifest), "--brief", str(self.brief)],
-                                   text=True, capture_output=True)
-        self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
-        self.assertTrue(json.loads(installed.stdout)["citations_verified"])
-        # Appending a second batch of by_ids after the first batch is fetched must preview cleanly,
-        # while unfrozen IDs in by_ids pages are still rejected.
-        self.new("two_batch_byids", new_end.isoformat())
-        self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", "two_batch_byids",
-                     "--start", new_start.isoformat(), "--end", new_end.isoformat(), "--prev-cutoff", new_end.isoformat()]
+        # Installed Box layout supports bootstrapped verify on both bundle.json and candidate.json
+        for target_f in (shift_bundle, self.cand_dir / "candidate.json"):
+            installed = subprocess.run([*self.launch, "verify", str(target_f),
+                                        "--manifest", str(self.manifest), "--brief", str(self.brief)],
+                                       text=True, capture_output=True)
+            self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
+            self.assertTrue(json.loads(installed.stdout)["citations_verified"])
+        # Appending a second batch of by_ids after the first batch is fetched must preview cleanly
+        pstate2 = make_parent_state(self.root / "pstate_shift2.json", revision=2,
+                                    bundle_path=shift_bundle, brief_path=shift_brief)
+        self.new("two_batch_byids", new_end.isoformat(), parent_state=pstate2, parent_bundle=shift_bundle,
+                 parent_brief=shift_brief, start=new_start, end=new_end)
         self.page("list", [tweet(1, new_start)], start=new_start, end=new_end)
         self.page("site/main_search", [tweet(2, new_start)], start=new_start, end=new_end)
         write(self.work / "tasks.json", dict(by_ids=["4"]))

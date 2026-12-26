@@ -342,6 +342,38 @@ def validate_profile(
             wiki_root,
             "paths.legacy_grok_pack_subdir",
         )
+    managed_cutover_date: str | None = None
+    if paths_cfg.get("managed_cutover_date") is not None:
+        raw_cut = paths_cfg.get("managed_cutover_date")
+        if not isinstance(raw_cut, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_cut):
+            raise ConfigError(f"paths.managed_cutover_date must be YYYY-MM-DD, got {raw_cut!r}")
+        try:
+            if dt.date.fromisoformat(raw_cut).isoformat() != raw_cut:
+                raise ValueError("non-canonical date")
+        except ValueError as exc:
+            raise ConfigError(f"Invalid paths.managed_cutover_date: {raw_cut!r}") from exc
+        managed_cutover_date = raw_cut
+    managed_environment: str | None = None
+    if paths_cfg.get("managed_environment") is not None:
+        raw_menv = paths_cfg.get("managed_environment")
+        if not isinstance(raw_menv, str) or raw_menv not in ALLOWED_V2_ENVIRONMENTS:
+            raise ConfigError(
+                f"paths.managed_environment must be one of {ALLOWED_V2_ENVIRONMENTS}, got {raw_menv!r}"
+            )
+        managed_environment = raw_menv
+    managed_state_file: Path | None = None
+    if paths_cfg.get("managed_state_file") is not None:
+        managed_state_file = resolve_anchored_path(
+            paths_cfg.get("managed_state_file"),
+            data_root,
+            "paths.managed_state_file",
+        )
+    if (managed_cutover_date is not None or managed_state_file is not None or managed_environment is not None):
+        if not (managed_cutover_date and managed_state_file and managed_environment):
+            raise ConfigError(
+                "paths.managed_cutover_date, paths.managed_environment, and paths.managed_state_file "
+                "must be declared together"
+            )
 
     # 3) xurl
     xurl_cfg = raw.get("xurl")
@@ -553,6 +585,9 @@ def validate_profile(
             "roster_path": str(roster_path),
             "grok_pack_dir": str(grok_pack_dir),
             "legacy_grok_pack_dir": str(legacy_grok_pack_dir) if legacy_grok_pack_dir else None,
+            "managed_cutover_date": managed_cutover_date,
+            "managed_environment": managed_environment,
+            "managed_state_file": str(managed_state_file) if managed_state_file else None,
             "work_root": str(work_root),
         },
         "xurl": {
@@ -643,6 +678,11 @@ def to_xurl_profile_dict(validated: dict[str, Any]) -> dict[str, Any]:
         "grok_pack_dir": Path(paths["grok_pack_dir"]),
         "legacy_grok_pack_dir": Path(paths["legacy_grok_pack_dir"])
         if paths.get("legacy_grok_pack_dir")
+        else None,
+        "managed_cutover_date": paths.get("managed_cutover_date"),
+        "managed_environment": paths.get("managed_environment"),
+        "managed_state_file": Path(paths["managed_state_file"])
+        if paths.get("managed_state_file")
         else None,
         "search_groups": list(xcfg["search_groups"]),
         "default_budget_usd": float(xcfg["default_budget_usd"]),
