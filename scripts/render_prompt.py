@@ -254,16 +254,21 @@ def render_profile(
     contract_note = "legacy_unknown，缺少 contract_version 和 v2 执行规则，禁止封存。"
     bootstrap_sha256: str | None = None
     if contract and build_dir == (proj / "build").resolve():
-        build_dir = build_dir / "shadow"
+        build_dir = build_dir / str(contract["environment"])
     if contract:
         bootstrap_path = proj / "box_tools" / "v2" / "bootstrap.py"
         if not bootstrap_path.is_file():
             raise RenderError(f"Missing required v2 bootstrapper: {bootstrap_path}")
         bootstrap_sha256 = sha256_file(bootstrap_path)
         sanitized_ctx["collection_contract"] = contract
+        env_delivery_note = (
+            "正式直写模式，按 B5 防覆盖检查后直写 Mac 并回读校验。"
+            if contract["environment"] == "prod"
+            else "仅限隔离演练，禁止正式同步。"
+        )
         contract_note = (
             f"v2 {contract['environment']}（发布号 `{contract['release_id']}`），策略 SHA-256 "
-            f"{xwire_bundle.digest(contract)}，引导器 SHA-256 {bootstrap_sha256}。仅限隔离演练，禁止正式同步。"
+            f"{xwire_bundle.digest(contract)}，引导器 SHA-256 {bootstrap_sha256}。{env_delivery_note}"
         )
         if contract["hotspot_kind"]:
             contract_note += f" 热点查询 {contract['hotspot_kind']}，排序 {contract['hotspot_order']}。"
@@ -389,7 +394,22 @@ def render_profile(
 
     release_source = (f"releases/{profile_name}/{release_id_display}/，禁用旧生产构建" if contract else
                       f"build/{prompt_build_filename} 和 build/manifest-{profile_name}.json")
-    core_runbook_text = runbook_bytes.decode("utf-8").replace("{{release_source_note}}", release_source)
+    environment_b3_note = (
+        "v2 正式直写模式（`prod`），仅拉取已冻结发布目录，禁止混用旧生产或影子目录。"
+        if environment_display == "prod"
+        else f"v2 为隔离影子模式（`{environment_display}`），禁止拉取生产版混用。"
+    )
+    environment_b5_note = (
+        "**正式直写已启用（prod）**。封存通过后按第 3、4 条执行防覆盖检查、直写 Mac Wiki 与推文包目录并回读校验 SHA-256。"
+        if environment_display == "prod"
+        else "**正式交付仅在启用后执行**。影子模式到此停止，未切换生产前仍保持旧生产版本。"
+    )
+    core_runbook_text = (
+        runbook_bytes.decode("utf-8")
+        .replace("{{release_source_note}}", release_source)
+        .replace("{{environment_b3_note}}", environment_b3_note)
+        .replace("{{environment_b5_note}}", environment_b5_note)
+    )
     core_runbook_text = (
         core_runbook_text.replace("{{profile}}", profile_name)
         .replace("{{reports_subdir}}", paths["reports_subdir"])
@@ -672,7 +692,7 @@ def publish_release(
             "bootstrap_sha256": bootstrap_sha,
             "profile": profile_name,
             "environment": contract["environment"],
-            "authorized_state": "shadow_only",
+            "authorized_state": "shadow_only" if contract["environment"] == "shadow" else "prod_direct",
             "machine_id": validated_profile["grok_box"]["mac_machine_id"],
             "release_id": release_id,
             "box_workdir": contract["workdir"],

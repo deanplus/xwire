@@ -36,7 +36,7 @@ LIST_ID_RE = re.compile(r"\A[0-9]{1,24}\Z")
 TAG_PREFIX_RE = re.compile(r"\A[A-Za-z0-9_-]{1,48}\Z")
 PROFILE_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]{1,48}\Z")
 RELEASE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
-ALLOWED_V2_ENVIRONMENTS = ("shadow",)
+ALLOWED_V2_ENVIRONMENTS = ("shadow", "prod")
 BOOTSTRAP_PROTOCOL_VERSION = 1
 
 
@@ -443,10 +443,12 @@ def validate_profile(
     box_groups = _validate_search_groups(box_cfg.get("search_groups", []), "grok_box.search_groups")
     raw_box_workdir = box_cfg.get("box_workdir")
     is_v2_box = "contract_version" in cp
+    raw_env_default = box_cfg.get("environment", "shadow") if is_v2_box else None
+    env_for_default = raw_env_default if isinstance(raw_env_default, str) and raw_env_default in ALLOWED_V2_ENVIRONMENTS else "shadow"
     box_workdir = _validate_canonical_box_path(
         raw_box_workdir
         if raw_box_workdir is not None
-        else (f"/home/box/xwire/shadow/{profile_name}" if is_v2_box else f"/home/box/{profile_name}-daily"),
+        else (f"/home/box/xwire/{env_for_default}/{profile_name}" if is_v2_box else f"/home/box/{profile_name}-daily"),
         "grok_box.box_workdir",
     )
     release_id: str | None = None

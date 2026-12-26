@@ -116,9 +116,32 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
                 config.load_profile(profile_file=_write_json(base / "bad_store.yaml", bad))
             # Reject unauthorized environment
             bad_env = _make_profile(base / "w1", layout="ai")
-            bad_env["grok_box"]["environment"] = "prod"
+            bad_env["grok_box"]["environment"] = "staging"
             with self.assertRaises(config.ConfigError):
                 config.load_profile(profile_file=_write_json(base / "bad_env.yaml", bad_env))
+            # Accept prod environment end-to-end (publish + pinned bootstrap + init-run under prod/<profile>)
+            prod_wd = base / "prod_wd"
+            prod_wd.mkdir(mode=0o700)
+            prod_raw = _make_profile(prod_wd, layout="ai")
+            prod_raw["grok_box"]["environment"] = "prod"
+            prod_cfg = config.load_profile(profile_file=_write_json(base / "prod.yaml", prod_raw))
+            prod_pub = render_prompt.publish_release(prod_cfg, release_out_dir=base / "prod_pub")
+            self.assertEqual(prod_pub["index"]["authorized_state"], "prod_direct")
+            prod_res = self._run_pinned_bootstrap(
+                Path(prod_pub["bootstrap_path"]),
+                prod_pub["bootstrap_sha256"],
+                ["--machine-id", prod_cfg["grok_box"]["mac_machine_id"],
+                 "--profile", prod_cfg["profile"],
+                 "--environment", "prod",
+                 "--expected-bootstrap-sha256", prod_pub["bootstrap_sha256"],
+                 "--box-workdir", str(prod_wd),
+                 "--index-source", prod_pub["index_path"],
+                 "--staging-dir", prod_pub["release_stage_dir"],
+                 "--exec-process", "init-run", "--manifest", prod_cfg["grok_box"]["manifest_box_target_path"],
+                 "--profile", prod_cfg["profile"], "--run-id", "prod_smoke_1"],
+            )
+            self.assertEqual(prod_res.returncode, 0, prod_res.stderr + prod_res.stdout)
+            self.assertTrue((prod_wd / "prod" / prod_cfg["profile"] / "runs" / "prod_smoke_1").is_dir())
             # Changing release_id or workdir changes contract_sha256
             cfg1 = config.load_profile(profile_file=_write_json(base / "p1.yaml", _make_profile(base / "w1", release_id="r1")))
             cfg2 = config.load_profile(profile_file=_write_json(base / "p2.yaml", _make_profile(base / "w1", release_id="r2")))

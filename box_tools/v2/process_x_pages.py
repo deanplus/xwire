@@ -327,9 +327,11 @@ def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object],
     require(isinstance(c, dict), "untrusted B3 baseline")
     assert isinstance(c, dict)
     release_dir = manifest_path.parent
+    env = m.get("environment")
     require(m.get("schema_version") == c.get("version") == 2
-            and c.get("mode") == "shadow" and c.get("environment") == "shadow"
-            and m.get("environment") == "shadow" and m.get("release_id") == c.get("release_id")
+            and env in ("shadow", "prod")
+            and c.get("mode") == env and c.get("environment") == env
+            and m.get("release_id") == c.get("release_id")
             and m.get("profile") == c.get("profile") and c.get("connector") == "free_x_mcp"
             and m.get("contract_sha256") == digest(c), "untrusted B3 baseline")
     box_workdir = Path(str(c["workdir"])).resolve()
@@ -1102,18 +1104,18 @@ def main(argv: list[str] | None = None, *, verified=None) -> int:
     require(args.profile == manifest["profile"], "wrong identity")
     box_workdir = Path(manifest["collection_contract"]["workdir"])
 
-    shadow_root = _check_no_symlinks_under(box_workdir / "shadow" / args.profile, box_workdir)
-    _ensure_private_dir(shadow_root, mode=0o700)
+    env_root = _check_no_symlinks_under(box_workdir / str(manifest["environment"]) / args.profile, box_workdir)
+    _ensure_private_dir(env_root, mode=0o700)
 
     # Bootstrap holds the stable profile lock through the entire command.
     if args.action == "init-run":
-        _cmd_init_run(args, shadow_root)
+        _cmd_init_run(args, env_root)
         return 0
     if args.action == "stage-page":
-        _cmd_stage_page(args, shadow_root, tools["xwire_run"], manifest, manifest_sha)
+        _cmd_stage_page(args, env_root, tools["xwire_run"], manifest, manifest_sha)
         return 0
     require(bool(RUN_ID_RE.fullmatch(args.run_id)), "wrong identity")
-    process(args, shadow_root, manifest, manifest_sha, tools)
+    process(args, env_root, manifest, manifest_sha, tools)
     return 0
 
 

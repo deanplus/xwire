@@ -36,7 +36,11 @@ import tempfile
 import types
 
 BOOTSTRAP_PROTOCOL_VERSION = 1
-ALLOWED_ENVIRONMENTS = ("shadow",)
+ALLOWED_ENVIRONMENTS = ("shadow", "prod")
+
+
+def _expected_auth_state(environment: str) -> str:
+    return "shadow_only" if environment == "shadow" else "prod_direct"
 HASH_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 PROFILE_RE = re.compile(r"\A[A-Za-z0-9_-]{1,48}\Z")
 RELEASE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -363,7 +367,7 @@ def _validate_release_index(
     require(idx.get("profile") == profile, "release index profile mismatch")
     require(idx.get("environment") == environment and environment in ALLOWED_ENVIRONMENTS,
             "release index environment mismatch")
-    require(idx.get("authorized_state") == "shadow_only", "unauthorized release state")
+    require(idx.get("authorized_state") == _expected_auth_state(environment), "unauthorized release state")
     rel_id = idx.get("release_id")
     require(isinstance(rel_id, str) and bool(RELEASE_ID_RE.fullmatch(rel_id)), "invalid release_id")
     require(idx.get("box_workdir") == box_workdir, "release index box_workdir mismatch")
@@ -639,7 +643,7 @@ def bootstrap_online(
         "machine_id": machine_id,
         "profile": profile,
         "environment": environment,
-        "authorized_state": "shadow_only",
+        "authorized_state": _expected_auth_state(environment),
         "box_workdir": str(box_workdir),
         "release_id": release_id,
         "release_dir": str(release_dir),
@@ -685,7 +689,7 @@ def bootstrap_offline(
             and rec.get("machine_id") == machine_id
             and rec.get("profile") == profile
             and rec.get("environment") == environment
-            and rec.get("authorized_state") == "shadow_only"
+            and rec.get("authorized_state") == _expected_auth_state(environment)
             and rec.get("box_workdir") == str(box_workdir),
             "offline trusted.json identity mismatch")
     release_id = rec.get("release_id")
