@@ -1,6 +1,7 @@
 """Shared, standard-library-only reader and strict validator for Box v2 (bundle v2/v3) evidence packs."""
 from __future__ import annotations
 
+from bisect import bisect_left
 import datetime as dt
 import hashlib
 import json
@@ -12,6 +13,8 @@ BJ = dt.timezone(dt.timedelta(hours=8))
 UTC = dt.timezone.utc
 DAY = dt.timedelta(days=1)
 RETENTION_DAYS_BJ = 7
+# Rolling automatic scan budget for unknown capabilities, independent of artifact retention.
+UNVERIFIED_SCAN_DAYS = 7
 
 MARKERS = {
     "bundle_version",
@@ -368,16 +371,16 @@ def _family_horizon_days(source_queryable_days, family):
     return val if is_int(val) and val >= 1 else None
 
 
-def _auto_gap_start(prev, start, end, verified_days, retention_days_bj=RETENTION_DAYS_BJ):
+def _auto_gap_start(prev, start, end, verified_days):
     """Compute automatic backfill start for [prev, start).
 
     - Verified finite `verified_days`: bound automatic backfill to `end - verified_days`.
-    - Unverified (`None`): bound automatic backfill to `end - retention_days_bj` while keeping
+    - Unverified (`None`): bound automatic backfill to `end - UNVERIFIED_SCAN_DAYS` while keeping
       anything older tracked as `horizon_unverified` (never falsely expired as recoverable=False).
     """
     if prev is None or prev >= start:
         return start
-    bound_days = verified_days if verified_days is not None else retention_days_bj
+    bound_days = verified_days if verified_days is not None else UNVERIFIED_SCAN_DAYS
     return min(start, max(prev.astimezone(UTC), end.astimezone(UTC) - dt.timedelta(days=bound_days)))
 
 
@@ -400,11 +403,23 @@ def _validate_source_queryable_days(sqd, *, tasks, hourly):
             require(fam in sqd, f"source_queryable_days missing task family {fam!r}")
 
 
+def _hourly_observations(bounds, slices, stamps):
+    """Clip UTC hours at request boundaries as well as at the task edges."""
+    stamps = sorted(stamps)
+    edges = sorted(set(bounds).union(*slices))
+    for cursor, stop in zip(edges, edges[1:]):
+        while cursor < stop:
+            edge = min(stop, cursor.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1))
+            yield cursor, edge, bisect_left(stamps, edge) - bisect_left(stamps, cursor)
+            cursor = edge
+
+
 def _check_tasks(doc, pages, start, end, prev):
     detail = doc["coverage_detail"]
     tasks = {t["tag"]: t for t in detail["tasks"]}
     rows = {r["id"]: r for r in doc["tweets"] + doc["evidence_tweets"]}
     current = {(p["task"], p["sha256"]) for p in pages}
+    count_slices = {}
     ids = {tag: set() for tag in tasks}
     for tid, row in rows.items():
         sources = {o["source"] for o in row["origins"] if (o["source"], o["page_sha256"]) in current}
@@ -442,6 +457,8 @@ def _check_tasks(doc, pages, start, end, prev):
                         unknown = True
                     else:
                         require(_instant(value) == edge or not task["met"], "echo mismatch")
+            if tag.startswith("counts_"):
+                count_slices[tag] = ranges
             require(task["effective_unknown"] == unknown, "time echo status mismatch")
             if task["met"]:
                 cursor = target[0]
@@ -504,17 +521,15 @@ def _check_tasks(doc, pages, start, end, prev):
                 and ct["met"] == (ct["reconciliation"] == "matched")
                 and isinstance(ct.get("buckets"), list), "counts binding mismatch")
         stamps = [_instant(rows[tid]["created_at_utc"]) for tid in t["ids"]]
-        cursor = ca
-        for bucket in ct["buckets"]:
-            edge = min(cb, cursor.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1))
+        observations = _hourly_observations((ca, cb), count_slices[ctag], stamps)
+        for bucket, (cursor, edge, observed) in zip(ct["buckets"], observations, strict=True):
             require(isinstance(bucket, dict) and _validate_interval(bucket.get("span")) == (cursor, edge)
-                    and is_int(bucket.get("observed")) and bucket["observed"] == sum(cursor <= ts < edge for ts in stamps)
+                    and is_int(bucket.get("observed")) and bucket["observed"] == observed
                     and "expected" in bucket and (bucket["expected"] is None or
                         (is_int(bucket["expected"]) and bucket["expected"] >= 0))
                     and (not ct["met"] or bucket["observed"] == bucket["expected"]), "invalid hourly bucket")
-            cursor = edge
-        require(cursor == cb and (not ct["met"] or ct["count"] == len(ct["buckets"]) ==
-                sum(p["valid"] for p in pages if p["task"] == ct["tag"])), "hourly coverage mismatch")
+        require(not ct["met"] or ct["count"] == len(ct["buckets"]) ==
+                sum(p["valid"] for p in pages if p["task"] == ctag), "hourly coverage mismatch")
     require(detail["list_met"] == (tasks["list"]["met"] and (not hourly or tasks["counts_list"]["met"])),
             "list_met mismatch")
 
@@ -688,8 +703,6 @@ def _validate_v3(doc, *, profile=None, date=None, environment=None):
     require(detail["plan_status"] == expected_plan, "plan_status recomputation mismatch")
 
     # Recompute incomplete_groups & run_status
-    has_unverified = any(g["status"] in ("rechecked_unverified", "horizon_unverified") for g in active_gaps)
-    has_active_unresolved = any(g["status"] == "active" for g in active_gaps)
     has_history_issue = bool(active_gaps or expired_gaps or warnings)
     expected_incomplete = [t["tag"] for t in detail["tasks"] if not t["met"] or t["tail"] or t["effective_unknown"]]
     if has_history_issue:
@@ -698,17 +711,22 @@ def _validate_v3(doc, *, profile=None, date=None, environment=None):
         expected_incomplete.append("selection")
     require(cov["incomplete_groups"] == expected_incomplete, "incomplete_groups recomputation mismatch")
 
-    if previous_token == "unknown" and not active_gaps and not expired_gaps:
-        expected_hstatus = "unknown_origin"
-    elif has_active_unresolved:
-        expected_hstatus = "active_gaps"
-    elif has_unverified:
-        expected_hstatus = "unverified_only"
-    elif expired_gaps or any(w["kind"] in ("unknown_origin", "expired_summary_only") for w in warnings):
-        expected_hstatus = "expired_warnings" if expired_gaps else "unknown_origin"
-    else:
-        expected_hstatus = "clean"
-    require(detail["history_status"] == expected_hstatus, "history_status recomputation mismatch")
+    inherited = [w for w in warnings if w["kind"] in ("unknown_origin", "expired_summary_only")]
+    if previous_token == "unknown":
+        require(any(w["kind"] == "unknown_origin" for w in inherited), "missing unknown origin warning")
+    if parent_id and parent_id["summary_only"]:
+        require(any(w["kind"] == "expired_summary_only" for w in inherited), "missing parent expiry warning")
+    for gap in active_gaps:
+        days = _family_horizon_days(detail["source_queryable_days"], gap["source_family"])
+        a, b = _validate_interval(gap["interval"])
+        if gap["status"] == "horizon_unverified":
+            require(days is None and b <= end - UNVERIFIED_SCAN_DAYS * DAY, "wrong unverified interval")
+        else:
+            require(a >= end - (days or UNVERIFIED_SCAN_DAYS) * DAY, "unsplit historical gap")
+    _, _, expected_warnings, expected_hstatus, view = _history_summary(
+        active_gaps, expired_gaps, inherited, previous_token)
+    require(detail["history_status"] == expected_hstatus and digest(warnings) == digest(expected_warnings)
+            and digest(detail.get("unscanned_history")) == digest(view), "history summary mismatch")
 
     origins = {(p["task"], p["sha256"]) for p in audit["pages"]}
     seen = _validate_tweets_common(doc, start, end, origins)
@@ -858,7 +876,6 @@ def carry_v3(
     contract,
     policy_sha,
     source_queryable_days,
-    retention_days_bj=RETENTION_DAYS_BJ,
 ):
     """Inherit, reconcile, split, mark unverified, and expire history gaps without locking current plan_status."""
     active = []
@@ -923,6 +940,15 @@ def carry_v3(
                 or (fam.startswith("site:") and t["kind"] != "exhaustive")):
             continue
         ta, tb = _instant(t["target"][0]), _instant(t["target"][1])
+        if fam == "list" and require_hourly:
+            counts = tasks_by_tag.get("counts_" + tag)
+            if not counts or not counts["met"]:
+                continue
+            # Split at the counts boundary before proving the intersection bucket by bucket.
+            ca, cb = _validate_interval(counts["target"])
+            ta, tb = max(ta, ca), min(tb, cb)
+            if ta >= tb:
+                continue
         updated = []
         for row in active:
             if (row["source_family"] != fam
@@ -989,8 +1015,8 @@ def carry_v3(
     # 3) Apply per-source verified queryable horizons (distinct from BJ retention window).
     # Only sources with an explicit verified finite horizon expire to recoverable=False.
     # Sources with unverified/unknown horizon (None) NEVER fabricate expired/recoverable=False;
-    # intervals older than BJ retention stay tracked as horizon_unverified with content-free warnings.
-    retention_cutoff = end - dt.timedelta(days=retention_days_bj)
+    # intervals older than the automatic scan window stay tracked as horizon_unverified with content-free warnings.
+    scan_cutoff = end - dt.timedelta(days=UNVERIFIED_SCAN_DAYS)
 
     def _record_prev_remainder(fam, source, query, verified_days):
         if prev is None:
@@ -1009,14 +1035,14 @@ def carry_v3(
                     "reasons": ["expired_beyond_queryable_horizon"],
                     "recoverable": False,
                 })
-        elif prev < min(start, retention_cutoff):
+        elif prev < min(start, scan_cutoff):
             active.append({
                 "source_family": fam,
                 "source": source,
                 "query": query,
                 "policy_sha256": policy_sha,
                 "reason": "unverified_queryable_horizon",
-                "interval": _span(prev, min(start, retention_cutoff)),
+                "interval": _span(prev, min(start, scan_cutoff)),
                 "status": "horizon_unverified",
                 "recheck_count": 0,
                 "unverified_reason": "queryable_horizon_unverified",
@@ -1027,6 +1053,15 @@ def carry_v3(
     if require_hourly:
         _record_prev_remainder("counts", "counts_gap", contract["list_query"],
                                _family_horizon_days(source_queryable_days, "counts"))
+
+        # A longer counts window cannot be reconciled without corresponding list pages.
+        # Preserve the skipped prefix separately from expired or unknown capability.
+        list_start = _auto_gap_start(prev, start, end, _family_horizon_days(source_queryable_days, "list"))
+        counts_start = _auto_gap_start(prev, start, end, _family_horizon_days(source_queryable_days, "counts"))
+        if counts_start < list_start:
+            active.append(dict(source_family="counts", source="counts_gap", query=contract["list_query"],
+                               policy_sha256=policy_sha, reason="no_corresponding_list_window",
+                               interval=_span(counts_start, list_start), status="active", recheck_count=0))
 
     def _restore_within_verified(row):
         restored = dict(row)
@@ -1073,20 +1108,20 @@ def carry_v3(
             else:
                 still_active.append(_restore_within_verified(row))
         else:
-            if gb <= retention_cutoff:
+            if gb <= scan_cutoff:
                 still_active.append(dict(
                     row,
                     status="horizon_unverified",
                     unverified_reason="queryable_horizon_unverified",
                 ))
-            elif ga < retention_cutoff < gb:
+            elif ga < scan_cutoff < gb:
                 still_active.append(dict(
                     row,
-                    interval=_span(ga, retention_cutoff),
+                    interval=_span(ga, scan_cutoff),
                     status="horizon_unverified",
                     unverified_reason="queryable_horizon_unverified",
                 ))
-                still_active.append(dict(row, interval=_span(retention_cutoff, gb)))
+                still_active.append(dict(row, interval=_span(scan_cutoff, gb)))
             else:
                 still_active.append(row)
 
@@ -1110,6 +1145,10 @@ def carry_v3(
     final_active = [dedup_active[k] for k in sorted(dedup_active, key=lambda x: (x[0], x[1], x[5], x[6], x[4]))]
     final_expired = _compact_expired(expired_raw)
 
+    return _history_summary(final_active, final_expired, base_warnings, previous_token)
+
+
+def _history_summary(final_active, final_expired, base_warnings, previous_token):
     # Build content-free history_warnings
     warnings_by_dig = {}
     for w in base_warnings:
@@ -1144,7 +1183,7 @@ def carry_v3(
         warnings_by_dig[digest(w)] = w
     final_warnings = [warnings_by_dig[k] for k in sorted(warnings_by_dig)]
 
-    # Determine history_status (matches xwire_bundle._validate_v3 recomputation)
+    # Determine history_status independently of the current plan.
     has_active_unresolved = any(g["status"] == "active" for g in final_active)
     has_unverified = any(g["status"] in ("rechecked_unverified", "horizon_unverified") for g in final_active)
     if previous_token == "unknown" and not final_active and not final_expired:
@@ -1212,7 +1251,9 @@ def reconcile_cross_day_continuation(parent_state, candidate_doc, *, require_hou
     if require_hourly is not None:
         require(hourly == require_hourly, "hourly policy mismatch")
     sqd = detail["source_queryable_days"]
-    if source_queryable_days is not None:
+    if source_queryable_days is None:
+        require(all(days is None for days in sqd.values()), "finite horizons require trusted source_queryable_days")
+    else:
         require(digest(sqd) == digest(source_queryable_days), "source_queryable_days policy mismatch")
     expected = carry_v3(parent_state=parent_state, parent_bundle=None, tasks=detail["tasks"],
                         start=end_dt - DAY, end=end_dt, prev=p_dt, previous_token=audit["previous"],

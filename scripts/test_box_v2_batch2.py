@@ -289,6 +289,31 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         self.assertEqual(p9["history_status"], "expired_warnings")
         self.assertTrue(any(w["kind"] == "expired_summary_only" for w in p9["history_warnings"]))
 
+    def test_counts_outside_list_and_partial_hourly_proof(self):
+        end = dt.datetime(2026, 12, 30, 0, 30, tzinfo=UTC)
+        start, prev = end - DAY, end - 8 * DAY
+        def span(a, b):
+            return [a.isoformat(), b.isoformat()]
+        args = dict(parent_bundle=None, start=start, end=end, prev=prev,
+                    previous_token=prev.isoformat(), contract={"list_query": "q", "hourly": True},
+                    policy_sha="a" * 64)
+        for days in (1, 3, None):
+            with self.subTest(list_days=days):
+                active, *_ = bundle.carry_v3(**args, parent_state=None, tasks=[],
+                                             source_queryable_days={"list": days, "counts": 10})
+                self.assertEqual([g["interval"] for g in active if g["source_family"] == "counts"],
+                                 [span(prev, end - (days or 7) * DAY)])
+        cut = end - 4 * DAY
+        old = dict(source_family="list", source="gap", query="q", policy_sha256=args["policy_sha"],
+                   status="active", reason="missing", interval=span(prev, start), recheck_count=0)
+        gap = dict(tag="gap", met=True, tail=False, target=span(prev, start), query="q", effective_unknown=False)
+        counts = dict(gap, tag="counts_gap", target=span(cut, start), reconciliation="matched",
+                      buckets=[dict(span=[b["start"], b["end"]], observed=0, expected=0)
+                               for b in _hourly_buckets(cut, start, [])])
+        active, *_ = bundle.carry_v3(**args, parent_state={"active_gaps": [old]}, tasks=[gap, counts],
+                                     source_queryable_days={"list": 10, "counts": 4})
+        self.assertEqual([g["interval"] for g in active], [span(prev, cut)])
+
     def test_per_source_queryable_horizons_decoupled_from_bj_retention(self):
         # Distinct per-source verified horizons:
         # - list: 10d (LONGER than 7d BJ retention -> 8d gap is still queried & recoverable!)
@@ -302,7 +327,7 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         pol_sha = manifest_doc["contract_sha256"]
         self.assertEqual(manifest_doc["collection_contract"]["source_queryable_days"], sqd)
 
-        end = dt.datetime(2026, 12, 30, 0, 0, tzinfo=UTC)
+        end = dt.datetime(2026, 12, 30, 0, 30, tzinfo=UTC)
         start = end - DAY
         prev = end - 8 * DAY  # 8 days old -> summary_only=True (>7d BJ retention), yet inside list=10d horizon!
         site_gap_5d = [
@@ -351,7 +376,9 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         # gap covers FULL 7 days [end-8d, start) (exceeding 7d BJ retention because list=10d!)
         for i in range(7):
             a = prev + i * DAY
-            self._stage_page(w, "gap", [], a, a + DAY, echoed=True)
+            # The last pre-counts tweet shares the UTC hour with the clipped first bucket.
+            rows = [tweet(702, a + DAY - dt.timedelta(minutes=1))] if i == 3 else []
+            self._stage_page(w, "gap", rows, a, a + DAY, echoed=True)
         # counts_gap covers ONLY 3 days [end-4d, start) (because counts=4d!)
         for i in range(3):
             a = (end - 4 * DAY) + i * DAY
@@ -365,7 +392,7 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             "--run-id", "multi_horizon", "--start", start.isoformat(), "--end", end.isoformat(),
             "--prev-cutoff", prev.isoformat(), "--parent-state", str(ps),
         ])
-        self.assertEqual(p["plan_status"], "met")
+        self.assertEqual(p["plan_status"], "met", [(t["tag"], t["reasons"]) for t in p["tasks"]])
         br = root / "multi_brief.md"
         br.write_text("# Multi\n- https://x.com/Alice/status/701\n", encoding="utf-8")
         s = self._run_cmd(exec_base, manifest, profile, "seal", [
@@ -392,6 +419,18 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         self.assertEqual(detail["active_gaps"][0]["status"], "active")
         self.assertEqual(detail["active_gaps"][0]["interval"], list_gap_9d)
 
+        bad = copy.deepcopy(doc)
+        bad["coverage_detail"]["history_warnings"] = []
+        ver = bad.pop("verification")
+        ver["body_sha256"] = bundle.digest(bad)
+        ver["receipt_sha256"] = bundle.digest({k: v for k, v in ver.items() if k != "receipt_sha256"})
+        bad["verification"] = ver
+        with self.assertRaises(ValueError):
+            bundle.validate(bad)
+
+        # A candidate cannot authorize its own finite capability claims.
+        with self.assertRaises(ValueError):
+            bundle.reconcile_cross_day_continuation(json.loads(ps.read_bytes()), doc, require_hourly=True)
         # Cross-day continuation passes with matching sqd and rejects mismatched sqd
         rec = bundle.reconcile_cross_day_continuation(
             json.loads(ps.read_bytes()), doc, require_hourly=True, source_queryable_days=sqd

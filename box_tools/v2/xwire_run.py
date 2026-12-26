@@ -10,6 +10,7 @@ from xwire_bundle import (
     BJ,
     RETENTION_DAYS_BJ,
     _auto_gap_start,
+    _hourly_observations,
     _family_horizon_days,
     carry_v3,
     _normalize_intervals,
@@ -263,7 +264,7 @@ class Evidence:
                     if cursor < a:
                         missing.append(span(cursor, a))
                 cursor = max(cursor, b)
-                if tag == "gap" and b - a > DAY:
+                if tag in ("gap", "counts_gap") and b - a > DAY:
                     errors.add("unsplit_gap")
             token, tokens = None, set()
             for expected, (num, (path, sha, data)) in enumerate(sorted(chain.items()), 1):
@@ -413,13 +414,12 @@ class Evidence:
 
     def reconcile(self, tag, chains, bounds, source):
         t, buckets = self.task("counts_" + tag, chains, bounds, self.c["list_query"], None)
-        spans = self.lib._canonical_utc_hour_spans(*bounds)
-        observed = defaultdict(int)
-        for tid in source["ids"]:
-            stamp = instant(self.rows[tid]["created_at_utc"])
-            observed[stamp.replace(minute=0, second=0, microsecond=0)] += 1
-        t["buckets"] = [dict(span=span(a, b), expected=buckets.get((a, b)),
-                             observed=observed[a.replace(minute=0, second=0, microsecond=0)]) for a, b in spans]
+        stamps = (instant(self.rows[tid]["created_at_utc"]) for tid in source["ids"])
+        spans = {}
+        for a, b, observed in _hourly_observations(bounds, chains, stamps):
+            spans[a, b] = observed
+        t["buckets"] = [dict(span=span(a, b), expected=buckets.get((a, b)), observed=n)
+                        for (a, b), n in spans.items()]
         state = "matched"
         if not chains:
             state = "missing"
