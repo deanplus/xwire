@@ -375,6 +375,10 @@ def render_profile(
         box.get("box_roster_path") or f"{box_release_dir}/rosters/{roster_abs.name}",
         "grok_box.box_roster_path",
     )
+    process_dep = next((d for d in (box.get("runtime_deps") or []) if d.get("name") == "process_x_pages"), None)
+    process_x_pages_box_target_path = (
+        str(process_dep["box_target_path"]) if process_dep else f"{box_release_dir}/scripts/process_x_pages.py"
+    )
     hourly_reconciliation_b3_note = (
         "（本配置要求按小时计数对账：使用 counts 目录）"
         if cp.get("require_hourly_reconciliation")
@@ -392,8 +396,10 @@ def render_profile(
     xwire_repo_display = _display_host_path(str(proj))
     grok_pack_dir_display = _display_host_path(str(validated_profile["paths"]["grok_pack_dir"])).rstrip("/")
 
-    release_source = (f"releases/{profile_name}/{release_id_display}/，禁用旧生产构建" if contract else
-                      f"build/{prompt_build_filename} 和 build/manifest-{profile_name}.json")
+    release_source = (f"build/{environment_display}/{prompt_build_filename} 和 build/{environment_display}/{manifest_name}" if contract else
+                      f"build/{prompt_build_filename} 和 build/{manifest_name}")
+    manifest_source_display = f"build/{environment_display}/{manifest_name}" if contract else f"build/{manifest_name}"
+    prompt_source_display = f"build/{environment_display}/{prompt_build_filename}" if contract else f"build/{prompt_build_filename}"
     environment_b3_note = (
         "v2 正式直写模式（`prod`），仅拉取已冻结发布目录，禁止混用旧生产或影子目录。"
         if environment_display == "prod"
@@ -407,6 +413,8 @@ def render_profile(
     core_runbook_text = (
         runbook_bytes.decode("utf-8")
         .replace("{{release_source_note}}", release_source)
+        .replace("{{manifest_source_display}}", manifest_source_display)
+        .replace("{{prompt_source_display}}", prompt_source_display)
         .replace("{{environment_b3_note}}", environment_b3_note)
         .replace("{{environment_b5_note}}", environment_b5_note)
     )
@@ -431,6 +439,7 @@ def render_profile(
         .replace("{{release_id}}", release_id_display)
         .replace("{{environment}}", environment_display)
         .replace("{{bootstrap_sha256}}", bootstrap_sha_display)
+        .replace("{{process_x_pages_box_target_path}}", process_x_pages_box_target_path)
     )
 
     schedule_prompt_rendered = (

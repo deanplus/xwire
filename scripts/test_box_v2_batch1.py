@@ -142,6 +142,33 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
             )
             self.assertEqual(prod_res.returncode, 0, prod_res.stderr + prod_res.stdout)
             self.assertTrue((prod_wd / "prod" / prod_cfg["profile"] / "runs" / "prod_smoke_1").is_dir())
+            # Also verify direct execution of process_x_pages.py (without bootstrap.py or trusted.sha256)
+            direct_wd = base / "prod_direct_wd"
+            direct_wd.mkdir(mode=0o700)
+            direct_raw = _make_profile(direct_wd, layout="ai")
+            direct_raw["grok_box"]["environment"] = "prod"
+            direct_cfg = config.load_profile(profile_file=_write_json(base / "prod_direct.yaml", direct_raw))
+            direct_pub = render_prompt.publish_release(direct_cfg, release_out_dir=base / "prod_direct_pub")
+            rel_dst = Path(direct_cfg["grok_box"]["box_release_dir"])
+            shutil.copytree(direct_pub["release_stage_dir"], rel_dst)
+            direct_proc = rel_dst / "scripts" / "process_x_pages.py"
+            direct_manifest = Path(direct_cfg["grok_box"]["manifest_box_target_path"])
+            r_init = subprocess.run(
+                [sys.executable, "-B", str(direct_proc), "init-run",
+                 "--manifest", str(direct_manifest), "--profile", direct_cfg["profile"], "--run-id", "direct_1"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
+            self.assertTrue((direct_wd / "prod" / direct_cfg["profile"] / "runs" / "direct_1").is_dir())
+            self.assertTrue((direct_wd / "control" / "profile.lock").is_file())
+            # Tampered dependency still fails closed in direct mode
+            (rel_dst / "tools" / "check_links.py").write_text("# tampered\n", encoding="utf-8")
+            r_tampered = subprocess.run(
+                [sys.executable, "-B", str(direct_proc), "init-run",
+                 "--manifest", str(direct_manifest), "--profile", direct_cfg["profile"], "--run-id", "direct_2"],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r_tampered.returncode, 0)
             # Changing release_id or workdir changes contract_sha256
             cfg1 = config.load_profile(profile_file=_write_json(base / "p1.yaml", _make_profile(base / "w1", release_id="r1")))
             cfg2 = config.load_profile(profile_file=_write_json(base / "p2.yaml", _make_profile(base / "w1", release_id="r2")))

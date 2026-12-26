@@ -339,9 +339,12 @@ def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object],
     require(Path(str(c["release_dir"])).resolve() == expected_release_dir == release_dir
             and manifest_path == Path(str(m["manifest_box_target_path"])).resolve(),
             "untrusted B3 release layout")
-    require(manifest_sha == read(release_dir / "trusted.sha256", root=release_dir,
-                                 require_owner=bind_runtime).decode("utf-8").strip(),
-            "untrusted B3 baseline")
+    trusted_sha_path = release_dir / "trusted.sha256"
+    require_trusted_sha = bind_runtime or trusted_sha_path.exists()
+    if require_trusted_sha:
+        require(manifest_sha == read(trusted_sha_path, root=release_dir,
+                                     require_owner=bind_runtime).decode("utf-8").strip(),
+                "untrusted B3 baseline")
 
     if bind_runtime:
         trusted_rec_path = box_workdir / "control" / "trusted.json"
@@ -369,13 +372,16 @@ def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object],
         seen_names.add(name)
 
     manifest_rel = manifest_path.name
-    expected_relpaths = set(expected_by_rel) | {manifest_rel, "trusted.sha256"}
+    expected_relpaths = set(expected_by_rel) | {manifest_rel}
+    if require_trusted_sha:
+        expected_relpaths.add("trusted.sha256")
     loaded = _scan_release_dir_strict(release_dir, expected_relpaths)
     if bind_runtime:
         require(loaded == verified[1], "release changed after bootstrap")
         loaded = verified[1]
     require(sha(loaded[manifest_rel]) == manifest_sha, "manifest changed during preflight")
-    require(loaded["trusted.sha256"].decode("utf-8").strip() == manifest_sha, "trusted.sha256 changed")
+    if require_trusted_sha:
+        require(loaded["trusted.sha256"].decode("utf-8").strip() == manifest_sha, "trusted.sha256 changed")
 
     files: dict[str, bytes] = {}
     for rel, (name, exp_sha, mapped) in expected_by_rel.items():
@@ -1094,29 +1100,47 @@ def main(argv: list[str] | None = None, *, verified=None) -> int:
     if args.action == "verify":
         if verified is not None and args.manifest is None:
             args.manifest = Path(verified[0]["manifest_box_target_path"])
-        require(verified is not None or HERE.name == "v2" and HERE.parent.name == "box_tools",
-                "installed verification requires pinned bootstrap")
         return verify(args, verified)
 
-    require(verified is not None, "Box commands require pinned bootstrap --exec-process")
     manifest, tools, manifest_sha = _preflight_checked(args.manifest, verified=verified)
     args.verified = verified
     require(args.profile == manifest["profile"], "wrong identity")
     box_workdir = Path(manifest["collection_contract"]["workdir"])
 
-    env_root = _check_no_symlinks_under(box_workdir / str(manifest["environment"]) / args.profile, box_workdir)
-    _ensure_private_dir(env_root, mode=0o700)
+    lock_fd: int | None = None
+    if verified is None:
+        import fcntl
+        _ensure_private_dir(box_workdir, mode=0o700)
+        control_dir = _check_no_symlinks_under(box_workdir / "control", box_workdir)
+        _ensure_private_dir(control_dir, mode=0o700)
+        lock_path = _check_no_symlinks_under(control_dir / "profile.lock", box_workdir)
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(lock_fd)
+            raise ValueError(f"profile lock busy: {lock_path}") from exc
+    try:
+        env_root = _check_no_symlinks_under(box_workdir / str(manifest["environment"]) / args.profile, box_workdir)
+        _ensure_private_dir(env_root, mode=0o700)
 
-    # Bootstrap holds the stable profile lock through the entire command.
-    if args.action == "init-run":
-        _cmd_init_run(args, env_root)
+        # Profile lock is held (by bootstrap or direct run) through the entire command.
+        if args.action == "init-run":
+            _cmd_init_run(args, env_root)
+            return 0
+        if args.action == "stage-page":
+            _cmd_stage_page(args, env_root, tools["xwire_run"], manifest, manifest_sha)
+            return 0
+        require(bool(RUN_ID_RE.fullmatch(args.run_id)), "wrong identity")
+        process(args, env_root, manifest, manifest_sha, tools)
         return 0
-    if args.action == "stage-page":
-        _cmd_stage_page(args, env_root, tools["xwire_run"], manifest, manifest_sha)
-        return 0
-    require(bool(RUN_ID_RE.fullmatch(args.run_id)), "wrong identity")
-    process(args, env_root, manifest, manifest_sha, tools)
-    return 0
+    finally:
+        if lock_fd is not None:
+            try:
+                import fcntl
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
 
 if __name__ == "__main__":
