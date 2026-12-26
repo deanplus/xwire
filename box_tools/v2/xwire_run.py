@@ -8,8 +8,9 @@ import re
 
 from xwire_bundle import (
     BJ,
-    QUERYABLE_HORIZON_DAYS,
     RETENTION_DAYS_BJ,
+    _auto_gap_start,
+    _family_horizon_days,
     carry_v3,
     _normalize_intervals,
     _subtract_ranges as _subtract_intervals,
@@ -512,16 +513,30 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
         tasks.append(t)
         return t
 
-    gap_start = max(prev, end - dt.timedelta(days=QUERYABLE_HORIZON_DAYS)) if prev else start
+    sqd = c["source_queryable_days"]
+    gap_start = _auto_gap_start(prev, start, end, _family_horizon_days(sqd, "list")) if prev else start
     windows = {"list": (start, end)}
     if gap_start < start:
         windows["gap"] = (gap_start, start)
     for tag, bounds in windows.items():
         t = collect(tag, bounds, c["list_query"], "recency")
         if c["hourly"]:
-            counted = ev.reconcile(tag, files.pop("counts_" + tag, {}), bounds, t)
-            t["reconciliation"] = counted["reconciliation"]
-            tasks.append(counted)
+            if tag == "gap":
+                cgap_start = max(gap_start, _auto_gap_start(prev, start, end, _family_horizon_days(sqd, "counts")))
+                if cgap_start < start:
+                    counted = ev.reconcile(tag, files.pop("counts_" + tag, {}), (cgap_start, start), t)
+                    t["reconciliation"] = (
+                        "partial_horizon"
+                        if (cgap_start > gap_start and counted["reconciliation"] == "matched")
+                        else counted["reconciliation"]
+                    )
+                    tasks.append(counted)
+                else:
+                    t["reconciliation"] = "horizon_expired"
+            else:
+                counted = ev.reconcile(tag, files.pop("counts_" + tag, {}), bounds, t)
+                t["reconciliation"] = counted["reconciliation"]
+                tasks.append(counted)
         else:
             t["reconciliation"] = "not_required"
     list_ok = tasks[0]["met"] and tasks[0]["reconciliation"] in ("matched", "not_required")
@@ -567,7 +582,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
         previous_token=p,
         contract=c,
         policy_sha=manifest["contract_sha256"],
-        queryable_horizon_days=QUERYABLE_HORIZON_DAYS,
+        source_queryable_days=sqd,
     )
 
     incomplete = [t["tag"] for t in tasks if not t["met"] or t["tail"] or t["effective_unknown"]]
@@ -631,7 +646,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
         effective_cutoff=eff_cutoff,
         list_met=list_ok,
         list_explicit_empty=bool(tasks[0].get("explicit_empty", False)),
-        queryable_horizon_days=QUERYABLE_HORIZON_DAYS,
+        source_queryable_days=sqd,
         retention_days_bj=RETENTION_DAYS_BJ,
         events=events,
         selected_subgroups=len(selected),

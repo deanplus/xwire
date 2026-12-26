@@ -488,8 +488,9 @@ def verify(args: argparse.Namespace, verified=None) -> int:
     if args.manifest:
         require(m["contract_sha256"] == doc["audit"]["contract_sha256"], "wrong policy")
         if doc["bundle_version"] == 3:
-            require(doc["environment"] == m["environment"] and doc["release_id"] == m["release_id"],
-                    "wrong release/environment")
+            require(doc["environment"] == m["environment"] and doc["release_id"] == m["release_id"]
+                    and doc["coverage_detail"]["source_queryable_days"] == m["collection_contract"]["source_queryable_days"],
+                    "wrong release/environment/horizons")
     result: dict[str, object] = dict(
         integrity=True,
         bundle_version=doc["bundle_version"],

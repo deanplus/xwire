@@ -218,7 +218,7 @@ def box_contract(profile):
     check(type(cp["contract_version"]) is int and cp["contract_version"] == 2, "contract_version")
     check(set(cp) <= {"connector", "contract_version", "strategy", "require_hourly_reconciliation",
                       "max_items_per_page", "hotspot_followup_only", "allow_paid_x_api", "hotspot_order",
-                      "hotspot_kind"}, "unexpected collection_policy field")
+                      "hotspot_kind", "source_queryable_days"}, "unexpected collection_policy field")
     check(cp.get("connector") == "free_x_mcp" and cp["allow_paid_x_api"] is False, "connector")
     check(si["list_filter"].split() in (["-is:reply", "-is:retweet"], ["-is:retweet", "-is:reply"]), "list_filter")
     limit = cp.get("max_items_per_page")
@@ -275,12 +275,28 @@ def box_contract(profile):
     for chk in ("check_links", "check_authors"):
         check(Path(deps[chk]["box_target_path"]).parent == Path(release_dir) / "tools",
               "checkers must reside in releases/<id>/tools")
+    expected_families = ["list"]
+    if cp["require_hourly_reconciliation"]:
+        expected_families.append("counts")
+    if hot:
+        expected_families.append("hotspot")
+    for g in groups:
+        expected_families.append(f"site:{g['id']}")
+    raw_sqd = cp.get("source_queryable_days")
+    source_queryable_days: dict[str, int | None] = {fam: None for fam in expected_families}
+    if raw_sqd is not None:
+        check(isinstance(raw_sqd, dict), "source_queryable_days")
+        for fam, days in raw_sqd.items():
+            check(isinstance(fam, str) and fam in source_queryable_days, f"source_queryable_days.{fam}")
+            check(days is None or (type(days) is int and 1 <= days <= 3650), f"source_queryable_days.{fam}")
+            source_queryable_days[fam] = days
     return dict(version=2, profile=profile["profile"], environment=environment, release_id=release_id,
                 workdir=workdir, release_dir=release_dir, control_dir=control_dir, lock_path=lock_path,
                 bootstrap_protocol_version=BOOTSTRAP_PROTOCOL_VERSION,
                 connector=cp["connector"], list_query=si["list_query"], max_items_per_page=limit,
                 hourly=cp["require_hourly_reconciliation"], groups=groups,
                 hotspot_kind=cp.get("hotspot_kind"), hotspot_order=cp.get("hotspot_order"),
+                source_queryable_days=source_queryable_days,
                 max_events=5, max_by_ids=7, mode=environment)
 
 

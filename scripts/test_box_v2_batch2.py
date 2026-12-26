@@ -42,7 +42,7 @@ def _hourly_buckets(a: dt.datetime, b: dt.datetime, tweet_times: list[dt.datetim
 
 
 class TestBatch2V3AndConsumers(unittest.TestCase):
-    def _setup_box(self, *, hourly: bool = True, hot: bool = False):
+    def _setup_box(self, *, hourly: bool = True, hot: bool = False, source_queryable_days: dict | None = None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
@@ -53,6 +53,8 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             dep["box_target_path"] = dep["box_target_path"].replace(box["box_workdir"], str(root))
         box["box_workdir"] = str(root)
         box["collection_policy"]["require_hourly_reconciliation"] = hourly
+        if source_queryable_days is not None:
+            box["collection_policy"]["source_queryable_days"] = source_queryable_days
         if hot:
             box["search_groups"] = []
             box["collection_policy"].update(
@@ -215,8 +217,9 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         self.assertEqual(p3["history_status"], "clean")
         self.assertEqual(p3["plan_status"], "met")
 
-        # Path B (Expiration after >7 days): rechecked_unverified interval moves to compacted expired_gaps,
-        # never falsely marked complete, never locks current plan_status!
+        # Path B1 (Unverified horizon default after >7 days): NEVER fabricate expired/recoverable=False!
+        # Gaps older than BJ retention stay tracked as horizon_unverified with content-free warnings,
+        # never locking current plan_status.
         d9_s = d1_s + 9 * DAY
         d9_e = d9_s + DAY
         ps_old = make_parent_state(
@@ -228,8 +231,8 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             summary_only=True,
             active_gaps=d2_doc["coverage_detail"]["active_gaps"],
         )
-        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "day9_expire"])
-        w9 = base / "runs/day9_expire"
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "day9_unver_horizon"])
+        w9 = base / "runs/day9_unver_horizon"
         for i in range(6):
             a = d9_s - (i + 1) * DAY
             self._stage_page(w9, "gap", [], a, a + DAY)
@@ -238,9 +241,46 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         self._stage_page(w9, "list", [tweet(901, t9)], d9_s, d9_e, echoed=True)
         self._stage_page(w9, "counts/list", _hourly_buckets(d9_s, d9_e, [t9]), d9_s, d9_e, echoed=True)
         self._stage_page(w9, "site/main_search", [tweet(901, t9)], d9_s, d9_e, echoed=True)
-        p9 = self._run_cmd(exec_base, manifest, profile, "preview", [
-            "--run-id", "day9_expire", "--start", d9_s.isoformat(), "--end", d9_e.isoformat(),
+        p9_unver = self._run_cmd(exec_base, manifest, profile, "preview", [
+            "--run-id", "day9_unver_horizon", "--start", d9_s.isoformat(), "--end", d9_e.isoformat(),
             "--prev-cutoff", d2_e.isoformat(), "--parent-state", str(ps_old),
+        ])
+        self.assertEqual(p9_unver["plan_status"], "met")
+        self.assertEqual(p9_unver["expired_gaps"], [])
+        self.assertEqual(len(p9_unver["active_gaps"]), 3)
+        self.assertTrue(all(g["status"] == "horizon_unverified" for g in p9_unver["active_gaps"]))
+        self.assertEqual(p9_unver["history_status"], "unverified_only")
+        self.assertTrue(any(w["kind"] == "horizon_unverified" for w in p9_unver["history_warnings"]))
+        self.assertTrue(any(w["kind"] == "expired_summary_only" for w in p9_unver["history_warnings"]))
+
+        # Path B2 (Explicit verified 7d horizon): intervals beyond verified 7d expire to compacted
+        # expired_gaps (recoverable=False), never falsely complete, never locking plan_status!
+        root_v, cfg_v, manifest_v, exec_v = self._setup_box(
+            hourly=True,
+            source_queryable_days={"list": 7, "counts": 7, "site:main_search": 7},
+        )
+        base_v = root_v / "shadow" / cfg_v["profile"]
+        ps_old_v = make_parent_state(
+            root_v / "ps_old_v.json",
+            profile=cfg_v["profile"],
+            revision=2,
+            effective_cutoff=d2_e.isoformat(),
+            report_date=d2_e.astimezone(bundle.BJ).date().isoformat(),
+            summary_only=True,
+            active_gaps=d2_doc["coverage_detail"]["active_gaps"],
+        )
+        self._run_cmd(exec_v, manifest_v, cfg_v["profile"], "init-run", ["--run-id", "day9_expire"])
+        w9v = base_v / "runs/day9_expire"
+        for i in range(6):
+            a = d9_s - (i + 1) * DAY
+            self._stage_page(w9v, "gap", [], a, a + DAY)
+            self._stage_page(w9v, "counts/gap", _hourly_buckets(a, a + DAY, []), a, a + DAY)
+        self._stage_page(w9v, "list", [tweet(901, t9)], d9_s, d9_e, echoed=True)
+        self._stage_page(w9v, "counts/list", _hourly_buckets(d9_s, d9_e, [t9]), d9_s, d9_e, echoed=True)
+        self._stage_page(w9v, "site/main_search", [tweet(901, t9)], d9_s, d9_e, echoed=True)
+        p9 = self._run_cmd(exec_v, manifest_v, cfg_v["profile"], "preview", [
+            "--run-id", "day9_expire", "--start", d9_s.isoformat(), "--end", d9_e.isoformat(),
+            "--prev-cutoff", d2_e.isoformat(), "--parent-state", str(ps_old_v),
         ])
         self.assertEqual(p9["plan_status"], "met")
         self.assertEqual(p9["active_gaps"], [])
@@ -248,6 +288,174 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         self.assertFalse(p9["expired_gaps"][0]["recoverable"])
         self.assertEqual(p9["history_status"], "expired_warnings")
         self.assertTrue(any(w["kind"] == "expired_summary_only" for w in p9["history_warnings"]))
+
+    def test_per_source_queryable_horizons_decoupled_from_bj_retention(self):
+        # Distinct per-source verified horizons:
+        # - list: 10d (LONGER than 7d BJ retention -> 8d gap is still queried & recoverable!)
+        # - counts: 4d (SHORTER than 7d BJ retention -> counts_gap only fetches [end-4d, start), older counts expire!)
+        # - site:main_search: 3d (SHORTER than 7d BJ retention -> 5d site gap expires inside BJ retention!)
+        sqd = {"list": 10, "counts": 4, "site:main_search": 3}
+        root, cfg, manifest, exec_base = self._setup_box(hourly=True, source_queryable_days=sqd)
+        profile = cfg["profile"]
+        base = root / "shadow" / profile
+        manifest_doc = json.loads(manifest.read_bytes())
+        pol_sha = manifest_doc["contract_sha256"]
+        self.assertEqual(manifest_doc["collection_contract"]["source_queryable_days"], sqd)
+
+        end = dt.datetime(2026, 12, 30, 0, 0, tzinfo=UTC)
+        start = end - DAY
+        prev = end - 8 * DAY  # 8 days old -> summary_only=True (>7d BJ retention), yet inside list=10d horizon!
+        site_gap_5d = [
+            (end - 5 * DAY).isoformat(),
+            (end - 4 * DAY).isoformat(),
+        ]
+        # Inherited horizon_unverified list gap at [end-9d, end-8d): inside newly verified list=10d -> restored active!
+        list_gap_9d = [
+            (end - 9 * DAY).isoformat(),
+            (end - 8 * DAY).isoformat(),
+        ]
+        ps = make_parent_state(
+            root / "ps_multi.json",
+            profile=profile,
+            revision=2,
+            effective_cutoff=prev.isoformat(),
+            report_date=prev.astimezone(bundle.BJ).date().isoformat(),
+            summary_only=True,
+            active_gaps=[
+                {
+                    "source_family": "site:main_search",
+                    "source": "main_search",
+                    "query": cfg["grok_box"]["search_groups"][0]["query"],
+                    "policy_sha256": pol_sha,
+                    "reason": "missing",
+                    "interval": site_gap_5d,
+                    "status": "active",
+                    "recheck_count": 0,
+                },
+                {
+                    "source_family": "list",
+                    "source": "gap",
+                    "query": cfg["source_identity"]["list_query"],
+                    "policy_sha256": pol_sha,
+                    "reason": "unverified_queryable_horizon",
+                    "interval": list_gap_9d,
+                    "status": "horizon_unverified",
+                    "recheck_count": 0,
+                    "unverified_reason": "queryable_horizon_unverified",
+                },
+            ],
+        )
+
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "multi_horizon"])
+        w = base / "runs/multi_horizon"
+        # gap covers FULL 7 days [end-8d, start) (exceeding 7d BJ retention because list=10d!)
+        for i in range(7):
+            a = prev + i * DAY
+            self._stage_page(w, "gap", [], a, a + DAY, echoed=True)
+        # counts_gap covers ONLY 3 days [end-4d, start) (because counts=4d!)
+        for i in range(3):
+            a = (end - 4 * DAY) + i * DAY
+            self._stage_page(w, "counts/gap", _hourly_buckets(a, a + DAY, []), a, a + DAY, echoed=True)
+        t_now = start + dt.timedelta(hours=3)
+        self._stage_page(w, "list", [tweet(701, t_now)], start, end, echoed=True)
+        self._stage_page(w, "counts/list", _hourly_buckets(start, end, [t_now]), start, end, echoed=True)
+        self._stage_page(w, "site/main_search", [tweet(701, t_now)], start, end, echoed=True)
+
+        p = self._run_cmd(exec_base, manifest, profile, "preview", [
+            "--run-id", "multi_horizon", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--prev-cutoff", prev.isoformat(), "--parent-state", str(ps),
+        ])
+        self.assertEqual(p["plan_status"], "met")
+        br = root / "multi_brief.md"
+        br.write_text("# Multi\n- https://x.com/Alice/status/701\n", encoding="utf-8")
+        s = self._run_cmd(exec_base, manifest, profile, "seal", [
+            "--run-id", "multi_horizon", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--prev-cutoff", prev.isoformat(), "--parent-state", str(ps), "--brief", str(br),
+        ])
+        doc = json.loads(Path(s["bundle_path"]).read_bytes())
+        detail = doc["coverage_detail"]
+        tasks_by_tag = {t["tag"]: t for t in detail["tasks"]}
+        self.assertEqual(detail["source_queryable_days"], sqd)
+        self.assertEqual(detail["retention_days_bj"], 7)
+        self.assertEqual(tasks_by_tag["gap"]["target"], [prev.isoformat(), start.isoformat()])
+        self.assertEqual(tasks_by_tag["counts_gap"]["target"], [(end - 4 * DAY).isoformat(), start.isoformat()])
+        self.assertEqual(tasks_by_tag["gap"]["reconciliation"], "partial_horizon")
+        self.assertEqual(tasks_by_tag["counts_gap"]["reconciliation"], "matched")
+        # site:main_search 5d gap expired (<7d BJ retention, >3d verified) + counts [end-8d, end-4d) expired (>4d verified)
+        exp_fams = {g["source_family"]: g for g in detail["expired_gaps"]}
+        self.assertEqual(set(exp_fams), {"site:main_search", "counts"})
+        self.assertEqual(exp_fams["counts"]["earliest_utc"], prev.isoformat())
+        self.assertEqual(exp_fams["counts"]["latest_utc"], (end - 4 * DAY).isoformat())
+        # list 9d gap was inside list=10d -> NOT expired, restored to active!
+        self.assertEqual(len(detail["active_gaps"]), 1)
+        self.assertEqual(detail["active_gaps"][0]["source_family"], "list")
+        self.assertEqual(detail["active_gaps"][0]["status"], "active")
+        self.assertEqual(detail["active_gaps"][0]["interval"], list_gap_9d)
+
+        # Cross-day continuation passes with matching sqd and rejects mismatched sqd
+        rec = bundle.reconcile_cross_day_continuation(
+            json.loads(ps.read_bytes()), doc, require_hourly=True, source_queryable_days=sqd
+        )
+        self.assertTrue(rec["reconciled"])
+        with self.assertRaises(ValueError):
+            bundle.reconcile_cross_day_continuation(
+                json.loads(ps.read_bytes()), doc, require_hourly=True,
+                source_queryable_days={"list": 7, "counts": 7, "site:main_search": 7},
+            )
+
+        # counts=1d with prev=end-3d -> gap runs [end-3d, start), NO counts_gap task, gap.reconciliation=horizon_expired
+        sqd2 = {"list": 7, "counts": 1, "site:main_search": None}
+        r2, c2, m2, ex2 = self._setup_box(hourly=True, source_queryable_days=sqd2)
+        b2 = r2 / "shadow" / c2["profile"]
+        prev2 = end - 3 * DAY
+        ps2_in = make_parent_state(
+            r2 / "ps2_base.json", profile=c2["profile"], revision=0
+        )
+        self._run_cmd(ex2, m2, c2["profile"], "init-run", ["--run-id", "p_d0"])
+        self._stage_page(b2 / "runs/p_d0", "list", [tweet(710, prev2 - dt.timedelta(hours=1))], prev2 - DAY, prev2)
+        self._stage_page(b2 / "runs/p_d0", "counts/list", _hourly_buckets(prev2 - DAY, prev2, [prev2 - dt.timedelta(hours=1)]), prev2 - DAY, prev2)
+        self._stage_page(b2 / "runs/p_d0", "site/main_search", [tweet(710, prev2 - dt.timedelta(hours=1))], prev2 - DAY, prev2)
+        self._run_cmd(ex2, m2, c2["profile"], "preview", [
+            "--run-id", "p_d0", "--start", (prev2 - DAY).isoformat(), "--end", prev2.isoformat(),
+            "--prev-cutoff", "first", "--parent-state", str(ps2_in),
+        ])
+        br0 = r2 / "br0.md"
+        br0.write_text("# D0\n- https://x.com/Alice/status/710\n", encoding="utf-8")
+        s0 = self._run_cmd(ex2, m2, c2["profile"], "seal", [
+            "--run-id", "p_d0", "--start", (prev2 - DAY).isoformat(), "--end", prev2.isoformat(),
+            "--prev-cutoff", "first", "--parent-state", str(ps2_in), "--brief", str(br0),
+        ])
+        ps2 = make_parent_state(r2 / "ps2.json", profile=c2["profile"], bundle_path=s0["bundle_path"], brief_path=s0["brief_path"])
+        self._run_cmd(ex2, m2, c2["profile"], "init-run", ["--run-id", "counts_1d"])
+        w2 = b2 / "runs/counts_1d"
+        for i in range(2):
+            a = prev2 + i * DAY
+            self._stage_page(w2, "gap", [], a, a + DAY, echoed=True)
+        self._stage_page(w2, "list", [tweet(711, t_now)], start, end, echoed=True)
+        self._stage_page(w2, "counts/list", _hourly_buckets(start, end, [t_now]), start, end, echoed=True)
+        self._stage_page(w2, "site/main_search", [tweet(711, t_now)], start, end, echoed=True)
+        self._run_cmd(ex2, m2, c2["profile"], "preview", [
+            "--run-id", "counts_1d", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--prev-cutoff", prev2.isoformat(), "--parent-state", str(ps2),
+            "--parent-bundle", s0["bundle_path"], "--parent-brief", s0["brief_path"],
+        ])
+        br2 = r2 / "br2.md"
+        br2.write_text("# D3\n- https://x.com/Alice/status/711\n", encoding="utf-8")
+        s2 = self._run_cmd(ex2, m2, c2["profile"], "seal", [
+            "--run-id", "counts_1d", "--start", start.isoformat(), "--end", end.isoformat(),
+            "--prev-cutoff", prev2.isoformat(), "--parent-state", str(ps2),
+            "--parent-bundle", s0["bundle_path"], "--parent-brief", s0["brief_path"], "--brief", str(br2),
+        ])
+        d2 = json.loads(Path(s2["bundle_path"]).read_bytes())
+        t2_map = {t["tag"]: t for t in d2["coverage_detail"]["tasks"]}
+        self.assertNotIn("counts_gap", t2_map)
+        self.assertEqual(t2_map["gap"]["reconciliation"], "horizon_expired")
+        self.assertEqual([g["source_family"] for g in d2["coverage_detail"]["expired_gaps"]], ["counts"])
+
+        # Invalid source_queryable_days rejected by xwire_config
+        for bad_sqd in ({"unknown_fam": 7}, {"list": True}, {"list": 0}, {"list": -3}, {"counts": "7"}):
+            with self.assertRaises(config.ConfigError):
+                self._setup_box(hourly=True, source_queryable_days=bad_sqd)
 
     def test_parent_boundaries_missing_artifacts_sameday_guard_and_crossday_reconcile(self):
         root, cfg, manifest, exec_base = self._setup_box(hourly=True)
@@ -464,6 +672,8 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             lambda d: d["audit"]["pages"][0].__setitem__("path", "../escape.json"),
             lambda d: d["audit"]["pages"][0].__setitem__("raw", 99),
             lambda d: d["coverage_detail"].__setitem__("effective_cutoff", None),
+            lambda d: d["coverage_detail"].__setitem__("source_queryable_days", {"list": True}),
+            lambda d: d["coverage_detail"].__setitem__("queryable_horizon_days", 7),
             lambda d: d["verification"].__setitem__("checker_version", "xwire-2"),
         ]
         for mut in bad_cases:
