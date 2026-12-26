@@ -20,9 +20,28 @@ def sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def read(path):
-    require(path.absolute() == path.resolve() and path.is_file(), f"unsafe path {path.name}")
-    return path.read_bytes()
+def _check_no_symlinks_under(path, root):
+    root_resolved = root.resolve()
+    rel = path.relative_to(root)
+    cur = root_resolved
+    for part in rel.parts:
+        require(part not in ("", ".", ".."), f"unsafe path {path.name}")
+        cur = cur / part
+        require(not cur.is_symlink(), f"unsafe path {path.name}")
+    resolved = cur.resolve()
+    require(resolved.is_relative_to(root_resolved), f"unsafe path {path.name}")
+    return resolved
+
+
+def read(path, *, root=None):
+    require(not path.is_symlink(), f"unsafe path {path.name}")
+    if root is not None:
+        resolved = _check_no_symlinks_under(path, root)
+        require(resolved.is_file(), f"unsafe path {path.name}")
+        return resolved.read_bytes()
+    resolved = path.resolve()
+    require(resolved.is_file(), f"unsafe path {path.name}")
+    return resolved.read_bytes()
 
 
 def module(name, raw):
@@ -32,26 +51,29 @@ def module(name, raw):
     return obj
 
 
-def preflight(path):
+def preflight(path, *, bind_runtime=True):
+    require(not path.is_symlink(), f"unsafe path {path.name}")
+    path = path.resolve()
     raw = read(path)
     m = loads(raw)
     c = m["collection_contract"]
     root = path.parent
     require(m["schema_version"] == c["version"] == 2 and c["mode"] == "shadow"
             and m["profile"] == c["profile"] and c["connector"] == "free_x_mcp"
-            and m["contract_sha256"] == digest(c) and Path(c["workdir"]) == root
-            and str(path) == m["manifest_box_target_path"]
-            and sha(raw) == read(root / "trusted.sha256").decode().strip(), "untrusted B3 baseline")
+            and m["contract_sha256"] == digest(c) and Path(c["workdir"]).resolve() == root
+            and path == Path(m["manifest_box_target_path"]).resolve()
+            and sha(raw) == read(root / "trusted.sha256", root=root).decode().strip(), "untrusted B3 baseline")
     files = {}
     for dep in [dict(m["prompt"], name="prompt"), dict(m["roster"], name="roster"), *m["runtime_deps"]]:
         name = dep["name"]
         target = Path(dep["box_target_path"])
-        require(target.is_relative_to(root) and ".." not in target.parts and name not in files
+        require(target.is_relative_to(Path(c["workdir"])) and ".." not in target.parts and name not in files
                 and dep.get("required", True) is True, "unsafe target")
-        content = read(target)
+        mapped = root / target.relative_to(Path(c["workdir"]))
+        content = read(mapped, root=root)
         require(sha(content) == dep["sha256"], f"drift: {name}")
-        if name in ("process_x_pages", "xwire_bundle", "xwire_run"):
-            require(target == HERE / (name + ".py"), "mixed runtime")
+        if bind_runtime and name in ("process_x_pages", "xwire_bundle", "xwire_run"):
+            require(mapped.resolve() == HERE / (name + ".py"), "mixed runtime")
         files[name] = content
     require(digest(c).encode() in files["prompt"], "mixed prompt")
     return m, {n: module(n, files[n]) for n in ("check_links", "check_authors", "legacy_pages")}
@@ -65,8 +87,9 @@ def check(tools, doc, brief):
 
 def verify(args):
     if args.manifest:
-        m, tools = preflight(args.manifest)
+        m, tools = preflight(args.manifest, bind_runtime=False)
         profile = m["profile"]
+        require(args.profile is None or args.profile == profile, "profile mismatch")
     else:
         tools = {n: module(n, read(HERE / (n + ".py"))) for n in ("check_links", "check_authors")}
         profile = args.profile
@@ -113,12 +136,12 @@ def main():
     if args.action == "verify":
         return verify(args)
     manifest, tools = preflight(args.manifest)
+    manifest_resolved = args.manifest.resolve()
     require(args.profile == manifest["profile"] and pack.match(pack.RUN_ID, args.run_id), "wrong identity")
-    root = args.manifest.parent / "shadow" / args.profile
-    require(root.resolve() == root and (root / "runs" / args.run_id).resolve() == root / "runs" / args.run_id,
-            "unsafe run directory")
-    lock = root / ".lock"
-    require(lock.resolve() == lock, "unsafe lock")
+    box_root = manifest_resolved.parent
+    root = _check_no_symlinks_under(box_root / "shadow" / args.profile, box_root)
+    _check_no_symlinks_under(root / "runs" / args.run_id, root)
+    lock = _check_no_symlinks_under(root / ".lock", root)
     with lock.open("a") as fd:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         process(args, root, manifest, tools)

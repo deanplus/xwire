@@ -43,8 +43,8 @@ def guard(old, new):
     require(set(new["coverage"]["incomplete_groups"]) <= set(old["coverage"]["incomplete_groups"])
             and gaps(new) <= gaps(old) and (old["run_status"] == "partial" or new["run_status"] != "partial"),
             "same-day coverage regression")
+    incoming = {r["id"]: r for r in new["tweets"] + new["evidence_tweets"]}
     for zone in ("tweets", "evidence_tweets"):
-        incoming = {r["id"]: r for r in new[zone]}
         for r in old[zone]:
             newer = incoming.get(r["id"])
             require(newer and set(r["sources"]) <= set(newer["sources"])
@@ -132,40 +132,48 @@ class Evidence:
 
     def add(self, item, tag, sha, bounds):
         if not isinstance(item, dict) or not match(ID, item.get("id")):
-            return None
+            return None, "malformed_item"
         tid = item["id"]
-        author = item.get("author", {})
+        raw_author = item.get("author")
+        if raw_author is not None and not isinstance(raw_author, dict):
+            return None, "malformed_item"
+        author = raw_author or {}
         aid = item.get("author_id", author.get("id"))
         require(author.get("id", aid) == aid, "embedded author conflict")
         if not match(ID, aid):
-            return None
+            return None, "malformed_item"
         for h in (item.get("username"), author.get("username"), author.get("screen_name")):
             if h is not None:
                 bind(self.users, aid, h)
         require(self.identities.setdefault(tid, aid) == aid, "conflicting status author")
         if aid not in self.users or "fx_author" in item or item.get("provider") == "fxtwitter":
-            return None
-        text = item.get("note_tweet", {}).get("text") or item.get("text")
+            return None, "malformed_item"
+        raw_note = item.get("note_tweet")
+        if raw_note is not None and not isinstance(raw_note, dict):
+            return None, "malformed_item"
+        text = (raw_note or {}).get("text") or item.get("text")
         if not isinstance(text, str) or not text.strip():
-            return None
+            return None, "malformed_item"
         raw = item.get("created_at", item.get("created_at_utc"))
         if raw is None and tag == "by_ids" and tid in self.rows:
             raw = self.rows[tid]["created_at_utc"]
         try:
             created = instant(raw)
         except ValueError:
-            return None
+            return None, "malformed_item"
         if tid in self.rows:
             require(instant(self.rows[tid]["created_at_utc"]) == created, "conflicting status time")
         if tag != "by_ids":
-            if not (bounds[0] <= created < bounds[1]) or self.lib._is_reply_or_pure_rt(item):
-                return None
+            if not (bounds[0] <= created < bounds[1]):
+                return None, "filtered_out_of_window"
+            if self.lib._is_reply_or_pure_rt(item):
+                return None, "filtered_reply_or_rt"
         elif tid not in self.selection.get("by_ids", []):
             raise ValueError("undeclared by_ids result")
         normalized = self.lib._normalize_tweet(dict(item, author_id=aid, username=self.users[aid],
                                                    created_at=created.isoformat()), {}, tag)
         if not normalized:
-            return None
+            return None, "malformed_item"
         row, note = normalized
         row["created_at_utc"] = created.isoformat()
         if tid in self.rows:
@@ -176,7 +184,7 @@ class Evidence:
             if note:
                 self.notes.add(tid)
         self.rows[tid]["origins"].append(dict(source=tag, page_sha256=sha))
-        return tid
+        return tid, None
 
     def task(self, tag, chains, bounds, query, order, kind="exhaustive"):
         counts = tag.startswith("counts_")
@@ -258,30 +266,55 @@ class Evidence:
                 pages.append(entry)
                 self.pages.append(entry)
                 if counts:
+                    bucket_sum = 0
+                    all_counts_valid = True
                     for bucket in data_rows:
-                        s, e, count = instant(bucket["start"]), instant(bucket["end"]), bucket["tweet_count"]
+                        if not isinstance(bucket, dict) or not {"start", "end", "tweet_count"} <= set(bucket):
+                            errors.add("invalid_bucket")
+                            all_counts_valid = False
+                            continue
+                        try:
+                            s, e = instant(bucket["start"]), instant(bucket["end"])
+                        except ValueError:
+                            errors.add("invalid_bucket")
+                            all_counts_valid = False
+                            continue
+                        count = bucket["tweet_count"]
                         if (not a <= s < e <= b or type(count) is not int or count < 0
                                 or (s, e) in buckets):
                             errors.add("invalid_bucket")
+                            all_counts_valid = False
                             continue
                         buckets[s, e] = count
+                        bucket_sum += count
                         entry["valid"] += 1
                     total = meta.get("total_tweet_count")
-                    if total is not None and (type(total) is not int or total != sum(r["tweet_count"] for r in data_rows)):
+                    if total is not None and (type(total) is not int or not all_counts_valid or total != bucket_sum):
                         errors.add("invalid_total")
                 else:
-                    for user in data.get("includes", {}).get("users", []) + data.get("users", []):
+                    inc_obj = data.get("includes")
+                    require(inc_obj is None or isinstance(inc_obj, dict), "invalid includes")
+                    inc_users = (inc_obj or {}).get("users", [])
+                    top_users = data.get("users", [])
+                    require(isinstance(inc_users, list) and isinstance(top_users, list), "invalid users")
+                    for user in inc_users + top_users:
+                        require(isinstance(user, dict) and "id" in user and "username" in user, "invalid user")
                         bind(self.users, user["id"], user["username"])
-                    if not n and type(size) is int and size == 0 and not token and not errors:
+                    if not n and type(size) is int and size == 0 and not token and not invalid:
                         ok = True
+                    discard_reasons = defaultdict(int)
                     for item in data_rows:
-                        tid = self.add(item, tag, sha, key)
+                        tid, reason = self.add(item, tag, sha, key)
                         if tid:
                             ok |= not bool(invalid)
                             ids.add(tid)
                             entry["valid"] += 1
                         else:
-                            errors.add("invalid_or_filtered")
+                            discard_reasons[reason] += 1
+                            if reason == "malformed_item":
+                                errors.add("malformed_item")
+                    if discard_reasons:
+                        entry["discard_reasons"] = dict(sorted(discard_reasons.items()))
                 entry["discarded"] = n - entry["valid"]
             tail |= bool(token)
             if kind == "exhaustive" and token:
@@ -290,6 +323,8 @@ class Evidence:
                 errors.add("extra_screen")
         if not chains:
             errors.add("missing")
+        elif not counts and not ok:
+            errors.add("no_valid_content")
         if tag != "by_ids" and cursor < bounds[1]:
             missing.append(span(cursor, bounds[1]))
             errors.add("slice_gap")
@@ -317,7 +352,7 @@ class Evidence:
             state = "mismatch"
         t.update(reconciliation=state, met=state == "matched", count=len(buckets))
         if not t["met"]:
-            t["reasons"].append("hourly_" + state)
+            t["reasons"] = sorted(set(t["reasons"]) | {"hourly_" + state})
         return t
 
 def carry(previous, tasks, end, unknown_history):

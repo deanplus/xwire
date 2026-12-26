@@ -208,3 +208,43 @@ class V2Box(unittest.TestCase):
         site.unlink()
         site.symlink_to(self.manifest)
         self.invoke("preview", False)
+
+    def test_filtered_items_punct_links_verify_profile_and_sameday_shift(self):
+        self.setup_box()
+        # 1) Normal filtered reply/out-of-window item in a page with valid tweets must NOT fail met,
+        #    while an all-filtered page must NOT be treated as a valid empty page.
+        new_start = START + dt.timedelta(hours=1)
+        new_end = END + dt.timedelta(hours=1)
+        reply = dict(tweet(99, new_start), referenced_tweets=[{"type": "replied_to", "id": "1"}])
+        out_of_win = tweet(98, START - dt.timedelta(seconds=1))
+        self.page("list", [tweet(1, new_start), reply, out_of_win])
+        self.page("site/main_search", [reply])
+        detail = self.invoke("preview")
+        self.assertTrue(detail["tasks"][0]["met"])
+        self.assertFalse(detail["tasks"][1]["met"])
+        self.assertIn("no_valid_content", detail["tasks"][1]["reasons"])
+        # Replace site/main_search with a valid tweet + null optional fields, plus an in-window by_ids tweet at START
+        self.page("site/main_search", [dict(tweet(2, new_start), author=None, note_tweet=None)])
+        write(self.work / "tasks.json", dict(by_ids=["4"]))
+        self.invoke("preview")
+        write(self.work / "by_ids/b_p1.json", dict(data=[tweet(4, START)]))
+        self.assertEqual(self.invoke("preview")["plan_status"], "met")
+        # 2) Brief with /api/v1/status prose and Chinese punctuation around canonical X links passes seal & verify.
+        self.brief.write_text("接口 GET /api/v1/status 正常；详见“https://x.com/alice/status/1”与 https://x.com/alice/status/2：完")
+        self.invoke("seal")
+        # 3) verify rejects conflicting --manifest + --profile, and accepts matching --manifest + --profile
+        self.invoke("verify", False, extra=["--manifest", str(self.manifest), "--profile", "wrong_profile"])
+        self.assertTrue(self.invoke("verify", True, extra=["--manifest", str(self.manifest),
+                                                           "--profile", "example_ai", "--brief", str(self.brief)])["citations_verified"])
+        # 4) Same-day cutoff shift: old in-window by_ids tweet (4) moved out of new main window into evidence_tweets passes guard.
+        self.new("shift", END.isoformat())
+        self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", "shift",
+                     "--start", new_start.isoformat(), "--end", new_end.isoformat(), "--prev-cutoff", END.isoformat()]
+        self.page("list", [tweet(1, new_start), tweet(3, new_start)], start=new_start, end=new_end)
+        self.page("site/main_search", [tweet(2, new_start)], start=new_start, end=new_end)
+        write(self.work / "tasks.json", dict(by_ids=["4"]))
+        self.invoke("preview")
+        write(self.work / "by_ids/b_p1.json", dict(data=[tweet(4, START)]))
+        self.assertEqual(self.invoke("preview")["plan_status"], "met")
+        self.brief.write_text("https://x.com/alice/status/1\nhttps://x.com/alice/status/2\nhttps://x.com/alice/status/3\nhttps://x.com/alice/status/4")
+        self.invoke("seal")

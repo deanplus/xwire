@@ -2,8 +2,8 @@
 import re
 
 LINK = re.compile(r"(?<![\w./:@%-])https://(?:www\.)?(?:x\.com|twitter\.com)/"
-                  r"([a-z0-9_]{1,15})/status/([0-9]{1,20})(?=$|[\s?&#)\]>,。；，、！】）]|[.](?!\w))", re.I)
-STATUS = re.compile(r"/status(?:es)?(?:/|\b)", re.I)
+                  r"([a-z0-9_]{1,15})/status/([0-9]{1,20})(?=$|[\s?&#)\]>,;:\"'。；：，、！”」』】）]|[.](?!\w))", re.I)
+STATUS = re.compile(r"(?:https?://[^\s)\]>\"'`]+|(?:www\.)?(?:x|twitter)\.com/[^\s)\]>\"'`]*)/status(?:es)?(?:/|\b)", re.I)
 
 
 def strict_links(text, rows):
