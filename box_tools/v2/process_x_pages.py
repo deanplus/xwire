@@ -415,6 +415,32 @@ def check(tools: dict[str, types.ModuleType], doc: dict[str, object], brief: byt
     return tools["check_authors"].strict_authors(pairs, rows)
 
 
+def _candidate_index(body, brief, raw_bundle):
+    delivery_status = {
+        "candidate_sealed": True,
+        "transferred": False,
+        "mac_received": False,
+        "wiki_delivered": False,
+        "chat_notified": False,
+    }
+    return {
+        "schema_version": 1,
+        "bundle_version": 3,
+        "profile": body["profile"],
+        "environment": body["environment"],
+        "release_id": body["release_id"],
+        "run_id": body["audit"]["run_id"],
+        "report_date": body["report_date"],
+        "cutoff_bj": body["cutoff_bj"],
+        "contract_sha256": body["audit"]["contract_sha256"],
+        "parent_identity": body["audit"]["parent_identity"],
+        "brief": {"path": "brief.md", "sha256": sha(brief), "bytes": len(brief)},
+        "bundle": {"path": "bundle.json", "sha256": sha(raw_bundle), "bytes": len(raw_bundle)},
+        "receipt_sha256": body["verification"]["receipt_sha256"],
+        "delivery_status": delivery_status,
+    }
+
+
 def verify(args: argparse.Namespace, verified=None) -> int:
     if args.manifest:
         m, tools, _ = _preflight_checked(args.manifest, verified=verified)
@@ -449,15 +475,8 @@ def verify(args: argparse.Namespace, verified=None) -> int:
                 "candidate brief.md hash/size mismatch")
         raw = bundle_bytes
         parsed = loads(raw)
-        require(isinstance(parsed, dict)
-                and parsed.get("bundle_version") == cand_idx.get("bundle_version") == 3
-                and parsed.get("profile") == cand_idx.get("profile")
-                and parsed.get("environment") == cand_idx.get("environment")
-                and parsed.get("release_id") == cand_idx.get("release_id")
-                and parsed.get("report_date") == cand_idx.get("report_date")
-                and parsed["audit"]["run_id"] == cand_idx.get("run_id")
-                and parsed["audit"]["contract_sha256"] == cand_idx.get("contract_sha256")
-                and parsed["verification"]["receipt_sha256"] == cand_idx.get("receipt_sha256"),
+        require(digest(cand_idx) == digest(_candidate_index(parsed, brief_bytes_cand, raw))
+                and parsed["verification"]["brief_sha256"] == sha(brief_bytes_cand),
                 "candidate bundle/index identity mismatch")
         if brief_path is None:
             brief_path = cand_dir / "brief.md"
@@ -723,6 +742,12 @@ def _load_parent_inputs(args: argparse.Namespace, manifest: dict[str, object], p
                 date=lc["report_date"],
                 environment=c["environment"] if bv == 3 else None,
             )
+            require(parent_bundle["verification"]["brief_sha256"] == lc.get("brief_sha256"),
+                    "parent brief not bound to bundle")
+            if bv == 3:
+                require(parent_bundle["audit"]["sequence"] == lc["sequence"]
+                        and parent_bundle["coverage_detail"]["effective_cutoff"] == lc.get("effective_cutoff"),
+                        "parent sequence or cutoff mismatch")
             if lc.get("run_id") is not None:
                 require(parent_bundle["audit"]["run_id"] == lc["run_id"], "parent bundle run_id mismatch")
             if lc.get("contract_sha256") is not None:
@@ -776,6 +801,8 @@ def _verify_existing_candidate(
             and idx["bundle"] == {"path": "bundle.json", "sha256": sha(cand_bundle_bytes), "bytes": len(cand_bundle_bytes)},
             "existing candidate file hash/size mismatch")
     cand_doc = pack.validate(loads(cand_bundle_bytes), profile=profile, environment=environment)
+    require(digest(idx) == digest(_candidate_index(cand_doc, cand_brief_bytes, cand_bundle_bytes)),
+            "existing candidate index mismatch")
     require(cand_doc["verification"]["body_sha256"] == expected_body_digest
             and cand_doc["verification"]["brief_sha256"] == sha(expected_brief_bytes)
             and cand_doc["verification"]["receipt_sha256"] == idx.get("receipt_sha256"),
@@ -957,6 +984,14 @@ def process(
             "inputs changed, preview again")
     brief = read(args.brief)
 
+    receipt = dict(check(tools, body, brief), citations_verified=True, checker_version="xwire-3",
+                   brief_sha256=sha(brief), body_sha256=body_dig)
+    body["verification"] = dict(receipt, receipt_sha256=digest(receipt))
+    pack.validate(body, profile=args.profile, environment=c["environment"])
+    run.guard(parent_bundle, body)
+    rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest, verified=args.verified)
+    require(rechecked_m == manifest and rechecked_sha == manifest_sha, "manifest changed")
+
     # Idempotent readback if this exact run_id was already sealed identically
     if os.path.lexists(cand_dir):
         require(cand_dir.is_dir() and not cand_dir.is_symlink(), "unsafe existing candidate dir")
@@ -971,16 +1006,9 @@ def process(
             expected_body_digest=body_dig,
             pack=pack,
         )
+        require(idem["receipt_sha256"] == body["verification"]["receipt_sha256"], "receipt changed")
         print(json.dumps(idem, ensure_ascii=False))
         return
-
-    receipt = dict(check(tools, body, brief), citations_verified=True, checker_version="xwire-3",
-                   brief_sha256=sha(brief), body_sha256=body_dig)
-    body["verification"] = dict(receipt, receipt_sha256=digest(receipt))
-    pack.validate(body, profile=args.profile, environment=c["environment"])
-    run.guard(parent_bundle, body)
-    rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest, verified=args.verified)
-    require(rechecked_m == manifest and rechecked_sha == manifest_sha, "manifest changed")
 
     raw_bundle = json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
     cand_dir.mkdir(mode=0o700, exist_ok=False)
@@ -990,32 +1018,11 @@ def process(
     bundle_out = cand_dir / "bundle.json"
     idx_out = cand_dir / "candidate.json"
 
-    brief_sha = write_readonly_exclusive(brief_out, brief, mode=0o400)
+    write_readonly_exclusive(brief_out, brief, mode=0o400)
     bundle_sha = write_readonly_exclusive(bundle_out, raw_bundle, mode=0o400)
 
-    delivery_status = {
-        "candidate_sealed": True,
-        "transferred": False,
-        "mac_received": False,
-        "wiki_delivered": False,
-        "chat_notified": False,
-    }
-    candidate_index = {
-        "schema_version": 1,
-        "bundle_version": 3,
-        "profile": args.profile,
-        "environment": c["environment"],
-        "release_id": c["release_id"],
-        "run_id": args.run_id,
-        "report_date": body["report_date"],
-        "cutoff_bj": body["cutoff_bj"],
-        "contract_sha256": manifest["contract_sha256"],
-        "parent_identity": body["audit"]["parent_identity"],
-        "brief": {"path": "brief.md", "sha256": brief_sha, "bytes": len(brief)},
-        "bundle": {"path": "bundle.json", "sha256": bundle_sha, "bytes": len(raw_bundle)},
-        "receipt_sha256": body["verification"]["receipt_sha256"],
-        "delivery_status": delivery_status,
-    }
+    candidate_index = _candidate_index(body, brief, raw_bundle)
+    delivery_status = candidate_index["delivery_status"]
     idx_bytes = (json.dumps(candidate_index, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     # Publish candidate.json LAST so partial/crashed candidate dirs are never mistaken for complete.
     atomic_write_bytes(idx_out, idx_bytes, mode=0o600)

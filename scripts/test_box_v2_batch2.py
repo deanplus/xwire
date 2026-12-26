@@ -79,6 +79,9 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         return root, cfg, manifest, exec_base
 
     def _run_cmd(self, exec_base, manifest, profile, action, extra, *, ok=True):
+        if "first" in extra and "--parent-state" not in extra:
+            initial = make_parent_state(manifest.parent.parent.parent / "initial.json", profile=profile, revision=0)
+            extra = [*extra, "--parent-state", str(initial)]
         cmd = [*exec_base, action, "--manifest", str(manifest), "--profile", profile, *extra]
         res = subprocess.run(cmd, capture_output=True, text=True)
         self.assertEqual(res.returncode == 0, ok, res.stderr + res.stdout[:400])
@@ -95,11 +98,11 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
 
     def test_multiday_gap_lifecycle_no_echo_recheck_close_and_expire(self):
         """Replay: Day 1 missing slice -> Day 2 no-echo bucket match (still unverified, plan met!)
-        -> Day 2b by_ids cannot close -> Day 3 echoed evidence closes OR Day 9 expires cleanly."""
+        -> Day 2b mismatched counts cannot close -> Day 3 echoed evidence closes OR Day 9 expires cleanly."""
         root, cfg, manifest, exec_base = self._setup_box(hourly=True)
         profile = cfg["profile"]
         base = root / "shadow" / profile
-        d1_s = dt.datetime(2026, 12, 10, 0, 0, tzinfo=UTC)
+        d1_s = dt.datetime(2026, 12, 10, 6, 0, tzinfo=UTC)
         d1_e = d1_s + DAY
 
         # Day 1: list missing [d1_s + 12h, d1_e) -> active gap!
@@ -137,31 +140,20 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         ps1_obj["managed_dates"][ps1_obj["last_confirmed"]["report_date"]]["wiki_delivery_confirmed"] = True
         self.assertEqual(bundle.compute_data_state_sha256(ps1_obj), sha_before)
 
-        # Day 2 (rolling back cutoff to d1_s+12h via gap on Day 2): suppose parent effective_cutoff was d1_s+12h
-        # so Day 2's gap=[d1_s+12h, d1_e) re-queries the exact missing 12h slice WITHOUT time echo,
-        # WITH matching AI hourly buckets -> MUST become rechecked_unverified, NEVER retired, and plan_status == "met"!
-        d2_s, d2_e = d1_e, d1_e + DAY
-        ps1_gap_path = make_parent_state(
-            root / "ps1_gap.json",
-            profile=profile,
-            revision=1,
-            bundle_path=cand1_bundle,
-            brief_path=cand1_brief,
-            effective_cutoff=(d1_s + dt.timedelta(hours=12)).isoformat(),
-        )
+        # A rolling window overlaps the prior hole without changing the confirmed cursor.
+        d2_s = d1_s + dt.timedelta(hours=12)
+        d2_e = d2_s + DAY
+        ps1_gap_path = ps1_path
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "day2_noecho"])
         w2 = base / "runs/day2_noecho"
-        t2 = d2_s + dt.timedelta(hours=3)
-        tg = d1_s + dt.timedelta(hours=15)
-        self._stage_page(w2, "list", [tweet(201, t2)], d2_s, d2_e, echoed=False)
-        self._stage_page(w2, "counts/list", _hourly_buckets(d2_s, d2_e, [t2]), d2_s, d2_e, echoed=False)
-        self._stage_page(w2, "gap", [tweet(150, tg)], d1_s + dt.timedelta(hours=12), d1_e, echoed=False)
-        self._stage_page(w2, "counts/gap", _hourly_buckets(d1_s + dt.timedelta(hours=12), d1_e, [tg]),
-                         d1_s + dt.timedelta(hours=12), d1_e, echoed=False)
-        self._stage_page(w2, "site/main_search", [tweet(201, t2)], d2_s, d2_e, echoed=False)
+        t2 = d2_s + dt.timedelta(hours=8)
+        tg = d2_s + dt.timedelta(hours=3)
+        self._stage_page(w2, "list", [tweet(201, t2), tweet(150, tg)], d2_s, d2_e, echoed=False)
+        self._stage_page(w2, "counts/list", _hourly_buckets(d2_s, d2_e, [t2, tg]), d2_s, d2_e, echoed=False)
+        self._stage_page(w2, "site/main_search", [tweet(201, t2), tweet(150, tg)], d2_s, d2_e, echoed=False)
         p2 = self._run_cmd(exec_base, manifest, profile, "preview", [
             "--run-id", "day2_noecho", "--start", d2_s.isoformat(), "--end", d2_e.isoformat(),
-            "--prev-cutoff", (d1_s + dt.timedelta(hours=12)).isoformat(),
+            "--prev-cutoff", d1_e.isoformat(),
             "--parent-state", str(ps1_gap_path), "--parent-bundle", str(cand1_bundle),
             "--parent-brief", str(cand1_brief),
         ])
@@ -175,7 +167,7 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         b2_md.write_text("https://x.com/alice/status/201\nhttps://x.com/alice/status/150\n", encoding="utf-8")
         s2 = self._run_cmd(exec_base, manifest, profile, "seal", [
             "--run-id", "day2_noecho", "--start", d2_s.isoformat(), "--end", d2_e.isoformat(),
-            "--prev-cutoff", (d1_s + dt.timedelta(hours=12)).isoformat(),
+            "--prev-cutoff", d1_e.isoformat(),
             "--parent-state", str(ps1_gap_path), "--parent-bundle", str(cand1_bundle),
             "--parent-brief", str(cand1_brief), "--brief", str(b2_md),
         ])
@@ -186,42 +178,36 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         # Day 2 counterexample: echoed gap WITHOUT matching AI hourly counts cannot close list gap!
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "day2_badcounts"])
         w2b = base / "runs/day2_badcounts"
-        self._stage_page(w2b, "list", [tweet(201, t2)], d2_s, d2_e, echoed=True)
-        self._stage_page(w2b, "counts/list", _hourly_buckets(d2_s, d2_e, [t2]), d2_s, d2_e, echoed=True)
-        self._stage_page(w2b, "gap", [tweet(150, tg)], d1_s + dt.timedelta(hours=12), d1_e, echoed=True)
-        # Missing bucket / wrong count on counts/gap -> mismatch -> list gap must stay active!
-        bad_gap_buckets = _hourly_buckets(d1_s + dt.timedelta(hours=12), d1_e, [tg])
-        bad_gap_buckets[0]["tweet_count"] += 9
-        self._stage_page(w2b, "counts/gap", bad_gap_buckets, d1_s + dt.timedelta(hours=12), d1_e, echoed=True)
-        self._stage_page(w2b, "site/main_search", [tweet(201, t2)], d2_s, d2_e, echoed=True)
+        self._stage_page(w2b, "list", [tweet(201, t2), tweet(150, tg)], d2_s, d2_e, echoed=True)
+        bad_buckets = _hourly_buckets(d2_s, d2_e, [t2, tg])
+        # Missing bucket / wrong count on counts/list -> mismatch -> list gap must stay active!
+        bad_buckets[0]["tweet_count"] += 9
+        self._stage_page(w2b, "counts/list", bad_buckets, d2_s, d2_e)
+        self._stage_page(w2b, "site/main_search", [tweet(201, t2), tweet(150, tg)], d2_s, d2_e, echoed=True)
         p2b = self._run_cmd(exec_base, manifest, profile, "preview", [
             "--run-id", "day2_badcounts", "--start", d2_s.isoformat(), "--end", d2_e.isoformat(),
-            "--prev-cutoff", (d1_s + dt.timedelta(hours=12)).isoformat(),
+            "--prev-cutoff", d1_e.isoformat(),
             "--parent-state", str(ps1_gap_path), "--parent-bundle", str(cand1_bundle),
             "--parent-brief", str(cand1_brief),
         ])
         self.assertTrue(any(g["source_family"] == "list" and g["status"] == "active" for g in p2b["active_gaps"]))
 
-        # Path A (New echoed evidence closes the rechecked_unverified interval AND splits partial overlap!)
+        # Path A (New echoed evidence closes the rechecked_unverified interval!)
         ps2_unver = make_parent_state(
             root / "ps2_unver.json",
             profile=profile,
             revision=2,
             bundle_path=Path(s2["bundle_path"]),
             brief_path=Path(s2["brief_path"]),
-            effective_cutoff=(d1_s + dt.timedelta(hours=12)).isoformat(),
         )
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "day3_echo_close"])
         w3 = base / "runs/day3_echo_close"
-        self._stage_page(w3, "list", [tweet(201, t2)], d2_s, d2_e, echoed=True)
-        self._stage_page(w3, "counts/list", _hourly_buckets(d2_s, d2_e, [t2]), d2_s, d2_e, echoed=True)
-        self._stage_page(w3, "gap", [tweet(150, tg)], d1_s + dt.timedelta(hours=12), d1_e, echoed=True)
-        self._stage_page(w3, "counts/gap", _hourly_buckets(d1_s + dt.timedelta(hours=12), d1_e, [tg]),
-                         d1_s + dt.timedelta(hours=12), d1_e, echoed=True)
-        self._stage_page(w3, "site/main_search", [tweet(201, t2)], d2_s, d2_e, echoed=True)
+        self._stage_page(w3, "list", [tweet(201, t2), tweet(150, tg)], d2_s, d2_e, echoed=True)
+        self._stage_page(w3, "counts/list", _hourly_buckets(d2_s, d2_e, [t2, tg]), d2_s, d2_e, echoed=True)
+        self._stage_page(w3, "site/main_search", [tweet(201, t2), tweet(150, tg)], d2_s, d2_e, echoed=True)
         p3 = self._run_cmd(exec_base, manifest, profile, "preview", [
             "--run-id", "day3_echo_close", "--start", d2_s.isoformat(), "--end", d2_e.isoformat(),
-            "--prev-cutoff", (d1_s + dt.timedelta(hours=12)).isoformat(),
+            "--prev-cutoff", d2_e.isoformat(),
             "--parent-state", str(ps2_unver), "--parent-bundle", s2["bundle_path"],
             "--parent-brief", s2["brief_path"],
         ])
@@ -237,24 +223,28 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             root / "ps_old.json",
             profile=profile,
             revision=2,
-            effective_cutoff=d9_s.isoformat(),
-            report_date=d9_s.astimezone(bundle.BJ).date().isoformat(),
+            effective_cutoff=d2_e.isoformat(),
+            report_date=d2_e.astimezone(bundle.BJ).date().isoformat(),
             summary_only=True,
             active_gaps=d2_doc["coverage_detail"]["active_gaps"],
         )
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "day9_expire"])
         w9 = base / "runs/day9_expire"
+        for i in range(6):
+            a = d9_s - (i + 1) * DAY
+            self._stage_page(w9, "gap", [], a, a + DAY)
+            self._stage_page(w9, "counts/gap", _hourly_buckets(a, a + DAY, []), a, a + DAY)
         t9 = d9_s + dt.timedelta(hours=4)
         self._stage_page(w9, "list", [tweet(901, t9)], d9_s, d9_e, echoed=True)
         self._stage_page(w9, "counts/list", _hourly_buckets(d9_s, d9_e, [t9]), d9_s, d9_e, echoed=True)
         self._stage_page(w9, "site/main_search", [tweet(901, t9)], d9_s, d9_e, echoed=True)
         p9 = self._run_cmd(exec_base, manifest, profile, "preview", [
             "--run-id", "day9_expire", "--start", d9_s.isoformat(), "--end", d9_e.isoformat(),
-            "--prev-cutoff", d9_s.isoformat(), "--parent-state", str(ps_old),
+            "--prev-cutoff", d2_e.isoformat(), "--parent-state", str(ps_old),
         ])
         self.assertEqual(p9["plan_status"], "met")
         self.assertEqual(p9["active_gaps"], [])
-        self.assertEqual(len(p9["expired_gaps"]), 1)
+        self.assertEqual(len(p9["expired_gaps"]), 3)
         self.assertFalse(p9["expired_gaps"][0]["recoverable"])
         self.assertEqual(p9["history_status"], "expired_warnings")
         self.assertTrue(any(w["kind"] == "expired_summary_only" for w in p9["history_warnings"]))
@@ -275,6 +265,12 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             "--run-id", "no_parent", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
             "--prev-cutoff", d0_s.isoformat(),
         ], ok=False)
+
+        orphan = subprocess.run([*exec_base, "preview", "--manifest", str(manifest), "--profile", profile,
+                                 "--run-id", "no_parent", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+                                 "--prev-cutoff", "first"], capture_output=True, text=True)
+        self.assertNotEqual(orphan.returncode, 0)
+        self.assertIn("--parent-state", orphan.stderr)
 
         # 2) Confirmed Day 0 candidate
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "d0"])
@@ -360,6 +356,15 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
         self.assertEqual(rec["undelivered_intermediate_dates"], ["2026-12-22"])
         self.assertIsNotNone(rec["non_list_intermediate_note"])
 
+        bad = json.loads(Path(s2["bundle_path"]).read_bytes())
+        bad["coverage_detail"]["tasks"][1]["buckets"][0]["expected"] = 999
+        ver = bad.pop("verification")
+        ver["body_sha256"] = bundle.digest(bad)
+        ver["receipt_sha256"] = bundle.digest({k: v for k, v in ver.items() if k != "receipt_sha256"})
+        bad["verification"] = ver
+        with self.assertRaises(ValueError):
+            bundle.reconcile_cross_day_continuation(json.loads(ps0.read_bytes()), bad, require_hourly=True)
+
         # 7) Same-day guard rejects expanded uncovered gap range EVEN WITH SAME REASON LABEL ("slice_gap")!
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "sd_gap1"])
         wg1 = base / "runs/sd_gap1"
@@ -436,7 +441,22 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             d["verification"] = ver
             return d
 
+        index = Path(s["candidate_index_path"])
+        idx = json.loads(index.read_bytes())
+        idx["delivery_status"]["mac_received"] = True
+        write(index, idx)
+        self._run_cmd(exec_base, manifest, profile, "seal", [
+            "--run-id", "v3_valid", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+            "--prev-cutoff", "first", "--brief", str(br),
+        ], ok=False)
+
         bad_cases = [
+            lambda d: d["audit"]["pages"][0].update(path="gap/wrong_p1.json"),
+            lambda d: d["audit"]["pages"][0].update(effective=[None, None]),
+            lambda d: d["groups"][0].update(count=True),
+            lambda d: d["coverage_detail"]["tasks"][0].update(ids=["99"]),
+            lambda d: d["coverage_detail"]["tasks"][0].update(pages=0),
+            lambda d: d["coverage_detail"]["tasks"][0]["target"].__setitem__(0, (d0_s - DAY).isoformat()),
             lambda d: d.__setitem__("bundle_version", 4),
             lambda d: d.__setitem__("bundle_version", True),
             lambda d: d.__setitem__("environment", "prod"),
@@ -536,6 +556,11 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             )
         self.assertEqual(set(authors_unconf), {"202"})  # only pre-cutover 2026-12-24!
 
+        errors = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            daily.collect_authors_from_local_packs(profile=prof_cfg, data_root=root / "data",
+                                                   today_bj=today_bj, managed_errors=errors)
+        self.assertTrue(errors)
         # 3) Expired outside 7-day BJ retention window -> rejected!
         write(state_file, st_obj)
         with contextlib.redirect_stderr(io.StringIO()):
@@ -581,6 +606,12 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             include_default_packs=False, today_bj=today_bj,
         )
         self.assertEqual(set(ok_from), {"101"})
+        renamed = write(root / "2026-12-24.json", json.loads((leg_dir / "2026-12-26.json").read_bytes()))
+        with self.assertRaises(SystemExit):
+            daily.collect_authors_from_local_packs(
+                extra_files=[renamed], strict_extra=True, extra_profiles=[prof_cfg],
+                include_default_packs=False, today_bj=today_bj,
+            )
         # Plain non-pack JSON via --from-file preserved!
         plain_json = write(root / "plain_authors.json", {"tweets": [{"id": "7", "author_id": "707", "username": "plain_u"}]})
         ok_plain = daily.collect_authors_from_local_packs(

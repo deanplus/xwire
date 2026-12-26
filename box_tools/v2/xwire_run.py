@@ -8,6 +8,11 @@ import re
 
 from xwire_bundle import (
     BJ,
+    QUERYABLE_HORIZON_DAYS,
+    RETENTION_DAYS_BJ,
+    carry_v3,
+    _normalize_intervals,
+    _subtract_ranges as _subtract_intervals,
     DAY,
     HANDLE,
     ID,
@@ -23,8 +28,6 @@ from xwire_bundle import (
 
 SLICE = re.compile(r"(\d{8}T\d{6}Z)_(\d{8}T\d{6}Z)_p([1-9]\d*)\.json")
 NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_]{0,47}")
-QUERYABLE_HORIZON_DAYS = 7
-RETENTION_DAYS_BJ = 7
 
 
 def instant(text):
@@ -33,50 +36,6 @@ def instant(text):
 
 def span(a, b):
     return [a.isoformat(), b.isoformat()]
-
-
-def _source_family(tag):
-    if tag in ("list", "gap"):
-        return "list"
-    if tag in ("counts_list", "counts_gap"):
-        return "counts"
-    if tag == "by_ids":
-        return "by_ids"
-    if tag.startswith("hot_"):
-        return "hotspot"
-    return f"site:{tag}"
-
-
-def _normalize_intervals(intervals):
-    parsed = sorted(
-        (a if isinstance(a, dt.datetime) else instant(a), b if isinstance(b, dt.datetime) else instant(b))
-        for a, b in intervals
-    )
-    merged = []
-    for a, b in parsed:
-        if a >= b:
-            continue
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-    return merged
-
-
-def _subtract_intervals(base, covers):
-    rem = list(base)
-    for ca, cb in covers:
-        nxt = []
-        for a, b in rem:
-            if cb <= a or ca >= b:
-                nxt.append((a, b))
-            else:
-                if a < ca:
-                    nxt.append((a, min(b, ca)))
-                if cb < b:
-                    nxt.append((max(a, cb), b))
-        rem = nxt
-    return rem
 
 
 def history(directory, profile, read):
@@ -117,6 +76,10 @@ def guard(old, new):
         require(set(nt["reasons"]) <= set(ot["reasons"]), "same-day task reason regression")
         if ot.get("effective_unknown") is False:
             require(nt.get("effective_unknown") is False, "same-day effective_unknown regression")
+        if nt["effective_unknown"] and nt.get("target"):
+            require(ot.get("target") and not _subtract_intervals(
+                _normalize_intervals([nt["target"]]), _normalize_intervals([ot["target"]])),
+                "same-day unknown range expanded")
         old_unc = _normalize_intervals(
             ot.get("uncovered") or ([ot["target"]] if (not ot["met"] and ot.get("target")) else [])
         )
@@ -142,7 +105,7 @@ def guard(old, new):
             require(newer and set(r["sources"]) <= set(newer["sources"])
                     and {o["source"] for o in r["origins"]} <= {o["source"] for o in newer["origins"]}
                     and all(r[k] == newer[k] for k in ("author_id", "username", "created_at_utc"))
-                    and len(newer["text"]) >= len(r["text"]), "same-day evidence regression")
+                    and newer["text"].startswith(r["text"]), "same-day evidence regression")
 
 
 def validate_choices(d, c, previous):
@@ -402,7 +365,6 @@ class Evidence:
                         require(isinstance(user, dict) and "id" in user and "username" in user, "invalid user")
                         bind(self.users, user["id"], user["username"])
                     if not n and type(size) is int and size == 0 and not token and not invalid:
-                        ok = True
                         explicit_empty_pages += 1
                     else:
                         non_empty_raw_pages += 1
@@ -427,7 +389,7 @@ class Evidence:
                 errors.add("extra_screen")
         if not chains:
             errors.add("missing")
-        elif not counts and not ok:
+        elif not counts and not ok and not (explicit_empty_pages and not non_empty_raw_pages):
             errors.add("no_valid_content")
         if tag != "by_ids" and cursor < bounds[1]:
             missing.append(span(cursor, bounds[1]))
@@ -444,7 +406,8 @@ class Evidence:
         task = dict(tag=tag, kind=kind, target=span(*bounds) if tag != "by_ids" else None,
                     query=query, order=order, count=len(ids), pages=len(pages), tail=tail,
                     effective_unknown=unknown, uncovered=missing, reasons=sorted(errors),
-                    met=not errors, valid_content=ok, explicit_empty=explicit_empty, ids=sorted(ids))
+                    met=not errors, valid_content=ok or explicit_empty,
+                    explicit_empty=explicit_empty, ids=sorted(ids))
         return task, buckets
 
     def reconcile(self, tag, chains, bounds, source):
@@ -467,339 +430,6 @@ class Evidence:
         if not t["met"]:
             t["reasons"] = sorted(set(t["reasons"]) | {"hourly_" + state})
         return t
-
-
-def _compact_expired(items):
-    """Compact expired gaps into content-free summary records by (source_family, source, query, policy_sha256)."""
-    grouped = {}
-    for item in items:
-        key = (item["source_family"], item["source"], item.get("query"), item["policy_sha256"])
-        a = instant(item["earliest_utc"])
-        b = instant(item["latest_utc"])
-        if key not in grouped:
-            grouped[key] = {
-                "source_family": item["source_family"],
-                "source": item["source"],
-                "query": item.get("query"),
-                "policy_sha256": item["policy_sha256"],
-                "earliest": a,
-                "latest": b,
-                "interval_count": int(item["interval_count"]),
-                "reasons": set(item["reasons"]),
-            }
-        else:
-            g = grouped[key]
-            g["earliest"] = min(g["earliest"], a)
-            g["latest"] = max(g["latest"], b)
-            g["interval_count"] += int(item["interval_count"])
-            g["reasons"].update(item["reasons"])
-    out = []
-    for key in sorted(grouped, key=lambda k: (k[0], k[1], k[2] or "", k[3])):
-        g = grouped[key]
-        out.append({
-            "source_family": g["source_family"],
-            "source": g["source"],
-            "query": g["query"],
-            "policy_sha256": g["policy_sha256"],
-            "earliest_utc": g["earliest"].isoformat(),
-            "latest_utc": g["latest"].isoformat(),
-            "interval_count": g["interval_count"],
-            "reasons": sorted(g["reasons"]),
-            "recoverable": False,
-        })
-    return out
-
-
-def _ai_hourly_proved_for_intersection(tag, ix_a, ix_b, tasks_by_tag, require_hourly):
-    if not require_hourly:
-        return True, False
-    ct = tasks_by_tag.get("counts_" + tag)
-    if not ct or ct.get("reconciliation") != "matched" or not ct["met"]:
-        return False, False
-    buckets = ct.get("buckets") or []
-    covered = []
-    for b in buckets:
-        ba, bb = instant(b["span"][0]), instant(b["span"][1])
-        if bb <= ix_a or ba >= ix_b:
-            continue
-        if b.get("observed") != b.get("expected"):
-            return False, False
-        covered.append((max(ba, ix_a), min(bb, ix_b)))
-    if _subtract_intervals([(ix_a, ix_b)], _normalize_intervals(covered)):
-        return False, False
-    return True, bool(ct.get("effective_unknown"))
-
-
-def carry_v3(
-    *,
-    parent_state,
-    parent_bundle,
-    tasks,
-    start,
-    end,
-    prev,
-    previous_token,
-    contract,
-    policy_sha,
-    queryable_horizon_days=QUERYABLE_HORIZON_DAYS,
-):
-    """Inherit, reconcile, split, mark unverified, and expire history gaps without locking current plan_status."""
-    active = []
-    expired_raw = []
-    base_warnings = []
-
-    if parent_state is not None:
-        active = [dict(row) for row in parent_state.get("active_gaps", [])]
-        expired_raw = [dict(row) for row in parent_state.get("expired_gaps", [])]
-        for w in parent_state.get("history_warnings", []):
-            if w.get("kind") in ("unknown_origin", "expired_summary_only"):
-                base_warnings.append(dict(w))
-    elif parent_bundle is not None:
-        # Migration/diagnostic seed from a verified v2 bundle when no v3 state existed
-        old_pol = parent_bundle["audit"]["contract_sha256"]
-        for row in parent_bundle["coverage_detail"].get("unscanned_history", []):
-            iv = row.get("interval")
-            if iv is None:
-                base_warnings.append(dict(kind="unknown_origin", source="history", reason="unknown_previous_cutoff"))
-            elif row.get("expired"):
-                expired_raw.append(dict(
-                    source_family=_source_family(row["source"]),
-                    source=row["source"],
-                    query=None,
-                    policy_sha256=old_pol,
-                    earliest_utc=instant(iv[0]).isoformat(),
-                    latest_utc=instant(iv[1]).isoformat(),
-                    interval_count=1,
-                    reasons=[row.get("reason", "expired")],
-                    recoverable=False,
-                ))
-            else:
-                active.append(dict(
-                    source_family=_source_family(row["source"]),
-                    source=row["source"],
-                    query=contract["list_query"] if _source_family(row["source"]) in ("list", "counts") else None,
-                    policy_sha256=old_pol,
-                    reason=row.get("reason", "unscanned"),
-                    interval=list(iv),
-                    status="active",
-                    recheck_count=0,
-                ))
-
-    if previous_token == "unknown":
-        base_warnings.append(dict(kind="unknown_origin", source="history", reason="unknown_previous_cutoff"))
-    if parent_state is not None and parent_state.get("last_confirmed") and parent_state["last_confirmed"].get("summary_only"):
-        base_warnings.append(dict(
-            kind="expired_summary_only",
-            source="history",
-            reason="parent_artifacts_expired_reverify_unavailable",
-        ))
-
-    tasks_by_tag = {t["tag"]: t for t in tasks}
-    require_hourly = bool(contract["hourly"])
-
-    # 1) Deduct / re-evaluate inherited active gaps against THIS run's met non-tail tasks
-    for t in tasks:
-        tag = t["tag"]
-        fam = _source_family(tag)
-        if (not t["met"] or t["tail"] or not t.get("target")
-                or fam in ("by_ids", "hotspot")
-                or (fam.startswith("site:") and t["kind"] != "exhaustive")):
-            continue
-        ta, tb = instant(t["target"][0]), instant(t["target"][1])
-        updated = []
-        for row in active:
-            if (row["source_family"] != fam
-                    or row.get("query") != t.get("query")
-                    or row["policy_sha256"] != policy_sha):
-                updated.append(row)
-                continue
-            ga, gb = instant(row["interval"][0]), instant(row["interval"][1])
-            if tb <= ga or ta >= gb:
-                updated.append(row)
-                continue
-            ia, ib = max(ga, ta), min(gb, tb)
-            if ga < ia:
-                updated.append(dict(row, interval=span(ga, ia)))
-            if ib < gb:
-                updated.append(dict(row, interval=span(ib, gb)))
-            # Evaluate intersection [ia, ib)
-            if fam == "list":
-                hourly_ok, counts_unknown = _ai_hourly_proved_for_intersection(tag, ia, ib, tasks_by_tag, require_hourly)
-                if not hourly_ok:
-                    updated.append(dict(row, interval=span(ia, ib)))
-                elif not t["effective_unknown"] and not counts_unknown:
-                    # Proven coverage with echoed bounds (and AI bucket match): retire [ia, ib)!
-                    pass
-                else:
-                    rechecked = dict(
-                        row,
-                        interval=span(ia, ib),
-                        status="rechecked_unverified",
-                        recheck_count=int(row.get("recheck_count", 0)) + 1,
-                        unverified_reason="no_time_echo",
-                    )
-                    updated.append(rechecked)
-            else:
-                if not t["effective_unknown"]:
-                    pass
-                else:
-                    rechecked = dict(
-                        row,
-                        interval=span(ia, ib),
-                        status="rechecked_unverified",
-                        recheck_count=int(row.get("recheck_count", 0)) + 1,
-                        unverified_reason="no_time_echo",
-                    )
-                    updated.append(rechecked)
-        active = updated
-
-    # 2) Record THIS run's unmet tasks into active_gaps
-    for t in tasks:
-        if not t["met"] and t.get("target"):
-            fam = _source_family(t["tag"])
-            for iv in (t["uncovered"] or [t["target"]]):
-                active.append({
-                    "source_family": fam,
-                    "source": t["tag"],
-                    "query": t.get("query"),
-                    "policy_sha256": policy_sha,
-                    "reason": ",".join(t["reasons"]),
-                    "interval": list(iv),
-                    "status": "active",
-                    "recheck_count": 0,
-                })
-
-    # 3) Split out intervals beyond connector queryable horizon into expired_gaps
-    horizon = end - dt.timedelta(days=queryable_horizon_days)
-    if prev is not None and prev < min(start, horizon):
-        exp_end = min(start, horizon)
-        expired_raw.append({
-            "source_family": "list",
-            "source": "gap",
-            "query": contract["list_query"],
-            "policy_sha256": policy_sha,
-            "earliest_utc": prev.isoformat(),
-            "latest_utc": exp_end.isoformat(),
-            "interval_count": 1,
-            "reasons": ["expired_beyond_queryable_horizon"],
-            "recoverable": False,
-        })
-        if require_hourly:
-            expired_raw.append({
-                "source_family": "counts",
-                "source": "counts_gap",
-                "query": contract["list_query"],
-                "policy_sha256": policy_sha,
-                "earliest_utc": prev.isoformat(),
-                "latest_utc": exp_end.isoformat(),
-                "interval_count": 1,
-                "reasons": ["expired_beyond_queryable_horizon"],
-                "recoverable": False,
-            })
-
-    still_active = []
-    for row in active:
-        ga, gb = instant(row["interval"][0]), instant(row["interval"][1])
-        if gb <= horizon:
-            expired_raw.append({
-                "source_family": row["source_family"],
-                "source": row["source"],
-                "query": row.get("query"),
-                "policy_sha256": row["policy_sha256"],
-                "earliest_utc": ga.isoformat(),
-                "latest_utc": gb.isoformat(),
-                "interval_count": 1,
-                "reasons": [row["reason"]],
-                "recoverable": False,
-            })
-        elif ga < horizon < gb:
-            expired_raw.append({
-                "source_family": row["source_family"],
-                "source": row["source"],
-                "query": row.get("query"),
-                "policy_sha256": row["policy_sha256"],
-                "earliest_utc": ga.isoformat(),
-                "latest_utc": horizon.isoformat(),
-                "interval_count": 1,
-                "reasons": [row["reason"]],
-                "recoverable": False,
-            })
-            still_active.append(dict(row, interval=span(horizon, gb)))
-        else:
-            still_active.append(row)
-
-    # Deduplicate active_gaps deterministically (keeping highest recheck_count on identical keys)
-    dedup_active = {}
-    for row in still_active:
-        key = (
-            row["source_family"],
-            row["source"],
-            row.get("query"),
-            row["policy_sha256"],
-            row["reason"],
-            row["interval"][0],
-            row["interval"][1],
-            row["status"],
-            row.get("unverified_reason"),
-        )
-        prev_row = dedup_active.get(key)
-        if prev_row is None or int(row.get("recheck_count", 0)) > int(prev_row.get("recheck_count", 0)):
-            dedup_active[key] = row
-    final_active = [dedup_active[k] for k in sorted(dedup_active, key=lambda x: (x[0], x[1], x[5], x[6], x[4]))]
-    final_expired = _compact_expired(expired_raw)
-
-    # Build content-free history_warnings
-    warnings_by_dig = {}
-    for w in base_warnings:
-        warnings_by_dig[digest(w)] = w
-    for row in final_active:
-        if row["status"] == "rechecked_unverified":
-            w = {
-                "kind": "rechecked_unverified",
-                "source": row["source"],
-                "reason": row.get("unverified_reason", "no_time_echo"),
-                "interval": list(row["interval"]),
-            }
-            warnings_by_dig[digest(w)] = w
-    for row in final_expired:
-        w = {
-            "kind": "expired_gap",
-            "source": row["source"],
-            "reason": ",".join(row["reasons"]),
-            "earliest_utc": row["earliest_utc"],
-            "latest_utc": row["latest_utc"],
-            "interval_count": row["interval_count"],
-            "recoverable": False,
-        }
-        warnings_by_dig[digest(w)] = w
-    final_warnings = [warnings_by_dig[k] for k in sorted(warnings_by_dig)]
-
-    # Determine history_status (matches xwire_bundle._validate_v3 recomputation)
-    has_active_unresolved = any(g["status"] == "active" for g in final_active)
-    has_unverified = any(g["status"] == "rechecked_unverified" for g in final_active)
-    if previous_token == "unknown" and not final_active and not final_expired:
-        hstatus = "unknown_origin"
-    elif has_active_unresolved:
-        hstatus = "active_gaps"
-    elif has_unverified:
-        hstatus = "unverified_only"
-    elif final_expired or any(w["kind"] in ("unknown_origin", "expired_summary_only") for w in final_warnings):
-        hstatus = "expired_warnings" if final_expired else "unknown_origin"
-    else:
-        hstatus = "clean"
-
-    # Compatibility summary view for digest display
-    unscanned_view = []
-    for w in final_warnings:
-        if w["kind"] in ("unknown_origin", "expired_summary_only"):
-            unscanned_view.append(dict(source=w["source"], reason=w["reason"], interval=None))
-    for g in final_active:
-        unscanned_view.append(dict(source=g["source"], reason=g["reason"], interval=g["interval"], status=g["status"]))
-    for g in final_expired:
-        unscanned_view.append(dict(source=g["source"], reason=",".join(g["reasons"]),
-                                   interval=[g["earliest_utc"], g["latest_utc"]], expired=True))
-
-    return final_active, final_expired, final_warnings, hstatus, unscanned_view
 
 
 def require_registered(c, tag, frozen):
@@ -845,6 +475,10 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
             require((valid is None and p == "unknown")
                     or (valid is not None and p not in ("first", "unknown") and instant(p) == instant(valid)),
                     "previous effective cutoff changed")
+            age = (dt.date.fromisoformat(report_date) - dt.date.fromisoformat(lc["report_date"])).days
+            require(age >= 0, "parent date regression")
+            require(lc.get("summary_only", False) == (age >= RETENTION_DAYS_BJ),
+                    "summary_only must match BJ retention window")
             if lc["report_date"] == report_date:
                 require(not lc.get("summary_only", False),
                         "cannot replace same-day report when parent is summary_only")
@@ -861,7 +495,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
             }
             sequence = lc["sequence"] + 1
     else:
-        require(p in ("first", "unknown"), "confirmed --parent-state required for explicit prev_cutoff")
+        require(p == "unknown", "confirmed --parent-state required for first or explicit prev_cutoff")
         require(parent_bundle is None, "--parent-bundle requires --parent-state")
 
     choices_doc, events = choices(work, c, previous)

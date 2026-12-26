@@ -1959,6 +1959,8 @@ def _load_managed_pack_policy(
         return {"managed": False, "error": None, "cutover_date": None, "environment": None, "state": None, "profile": pname}
 
     eff_cutover = cutover or marker_cutover
+    if has_marker and cutover and marker_cutover != cutover:
+        marker_error = "managed marker cutover_date mismatch"
     if marker_error:
         return {"managed": True, "error": marker_error, "cutover_date": eff_cutover, "environment": menv, "state": None, "profile": pname}
     if not pname:
@@ -1972,6 +1974,9 @@ def _load_managed_pack_policy(
             "state": None,
             "profile": pname,
         }
+    if new_d is None or not new_d.is_dir():
+        return {"managed": True, "error": "missing managed pack directory", "cutover_date": cutover,
+                "environment": menv, "state": None, "profile": pname}
     state_path = Path(state_raw)
     if state_path.is_symlink() or not state_path.is_file():
         return {
@@ -1997,10 +2002,10 @@ def _load_managed_pack_policy(
             "state": None,
             "profile": pname,
         }
-    if state_doc.get("cutover_date") is not None and state_doc["cutover_date"] != cutover:
+    if state_doc.get("cutover_date") != cutover:
         return {
             "managed": True,
-            "error": f"managed state cutover_date mismatch ({state_doc['cutover_date']} != {cutover})",
+            "error": f"managed state cutover_date mismatch ({state_doc.get('cutover_date')} != {cutover})",
             "cutover_date": cutover,
             "environment": menv,
             "state": None,
@@ -2044,6 +2049,17 @@ def _seed_pack(
         if isinstance(obj_prof, str) and obj_prof in managed_policies_by_profile:
             eff_policy = managed_policies_by_profile[obj_prof]
 
+    dated = bool(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", path.name))
+    if not auto and isinstance(obj, dict) and (is_bundle or "report_date" in obj or "run_status" in obj or dated):
+        if managed_policies_by_profile and obj.get("profile") not in managed_policies_by_profile:
+            raise ValueError("unknown profile for explicit pack")
+        if dated and obj.get("report_date", path.stem) != path.stem:
+            raise ValueError("explicit pack filename/date mismatch")
+        if eff_policy and eff_policy.get("managed"):
+            if eff_policy.get("error") or obj.get("profile") != eff_policy["profile"]:
+                raise ValueError("invalid managed control or profile")
+            if not xwire_bundle._valid_date_str(obj.get("report_date", path.stem if dated else None)):
+                raise ValueError("missing or invalid explicit pack date")
     if is_bundle:
         bv = obj.get("bundle_version")
         if bv == 3 or "delivery_status" in obj or "candidate_sealed" in obj:
@@ -2089,7 +2105,7 @@ def _seed_pack(
                 raise ValueError(f"managed control state unavailable: {eff_policy.get('error')}")
             if cut is not None and cand_date is not None and cand_date >= cut:
                 raise ValueError(f"legacy/unmarked pack rejected on managed date {cand_date} (>= {cut})")
-        elif cand_date is not None and cut is not None and cand_date >= cut and isinstance(obj, dict) and "report_date" in obj:
+        elif cand_date is not None and cut is not None and cand_date >= cut:
             raise ValueError(f"explicit legacy pack rejected on managed date {cand_date} (>= {cut})")
 
     if auto and isinstance(obj, dict):
@@ -2110,6 +2126,7 @@ def collect_authors_from_local_packs(
     extra_profiles: list[dict[str, Any]] | None = None,
     include_default_packs: bool | None = None,
     today_bj: dt.date | None = None,
+    managed_errors: list[str] | None = None,
 ) -> dict[str, dict[str, str]]:
     """Collect free `author_id -> username` mappings from profile grok-packs, read-only legacy fallback, and extra files."""
     collected: dict[str, dict[str, str]] = {}
@@ -2125,6 +2142,9 @@ def collect_authors_from_local_packs(
         profiles_for_policy.append(profile)
     if extra_profiles:
         profiles_for_policy.extend(extra_profiles)
+    if extra_files and include_default_packs is False and profile is None:
+        entries, _ = _collect_profile_inventory(data_root=scan_data_root, wiki_root=wiki_root, strict=True)
+        profiles_for_policy = [cfg for _, cfg in entries] + profiles_for_policy
     for cfg in profiles_for_policy:
         pname = str(cfg.get("name") or "")
         new_d_pol = (
@@ -2206,7 +2226,11 @@ def collect_authors_from_local_packs(
     new_batches_by_pair: list[tuple[Path | None, set[str], str, dict[str, Any]]] = []
     for new_d, leg_d, pname, cfg in dir_pairs:
         mpol = _load_managed_pack_policy(cfg, new_d)
+        if policies_by_profile.get(pname, {}).get("managed"):
+            mpol = policies_by_profile[pname]
         if mpol["managed"] and mpol["error"]:
+            if managed_errors is not None:
+                managed_errors.append(mpol["error"])
             print(
                 f"[WARN] Halting managed pack import for profile {pname or 'unknown'}: {mpol['error']}",
                 file=sys.stderr,
@@ -2227,10 +2251,17 @@ def collect_authors_from_local_packs(
                             today_bj=eff_today_bj,
                         )
                     except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+                        if mpol["managed"] and managed_errors is not None:
+                            managed_errors.append(str(exc))
                         print(f"[WARN] Ignoring author pack {p.name}: {exc}", file=sys.stderr)
                         continue
                     _extract_authors_from_json_obj(obj, collected, now_iso)
                 batch_names_by_new_dir[r_new] = batch_names
+        if managed_errors is not None and mpol.get("state"):
+            for day, entry in mpol["state"].get("managed_dates", {}).items():
+                if (0 <= (eff_today_bj - dt.date.fromisoformat(day)).days < 7 and
+                        (not entry["pack_delivery_confirmed"] or f"{day}.json" not in batch_names)):
+                    managed_errors.append(f"missing or unconfirmed pack {pname}/{day}")
         new_batches_by_pair.append((leg_d, batch_names, pname, mpol))
 
     # 2. Read-only legacy fallback: strictly forbidden for managed dates or errored managed chains.
@@ -2814,12 +2845,14 @@ def save_author_cache(cache_path: Path, cache: dict[str, dict[str, str]]) -> Non
 
 
 def maybe_seed_local_authors(
-    cache_path: Path, *, enabled: bool = True, profile: dict[str, Any] | None = None
+    cache_path: Path, *, enabled: bool = True, profile: dict[str, Any] | None = None,
+    managed_errors: list[str] | None = None
 ) -> dict[str, dict[str, str]]:
     if not enabled:
         return load_author_cache(cache_path)
     seed_updates = collect_authors_from_local_packs(
         _EXPLICIT_WIKI_ROOT,
+        managed_errors=managed_errors,
         data_root=DATA_ROOT,
         profile=None,
         extra_profiles=[profile] if profile is not None else None,
@@ -4143,7 +4176,9 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         if len(plan["tasks"]) != len({t["tag"] for t in plan["tasks"]}):
             sys.exit("Duplicate task tag in fetch plan")
         ledger = CostLedger(out_dir / "cost_ledger.jsonl", window)
-        cache = _without_fx_cache(maybe_seed_local_authors(cache_path, enabled=not args.no_seed_local, profile=profile), fx)
+        managed_errors = []
+        cache = _without_fx_cache(maybe_seed_local_authors(
+            cache_path, enabled=not args.no_seed_local, profile=profile, managed_errors=managed_errors), fx)
         cache_updates: dict[str, dict[str, str]] = {}
 
         print(f"Profile     : {profile['name']} ({profile['title']})")
@@ -4885,13 +4920,15 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         search_min_eng = (
             max(0, int(raw_search_min_eng)) if raw_search_min_eng is not None else None
         )
+        if managed_errors:
+            print("[WARN] Paid author resolution disabled due to managed pack errors", file=sys.stderr)
         author_res = resolve_missing_authors(
             tweets=all_raw_tweets,
             cache=cache,
             cache_updates=cache_updates,
             ledger=ledger,
             budget_usd=author_budget_usd,
-            mode="none" if (fatal_env_error or uncertain_abort_error or fx_paid_blocked) else args.resolve_authors,
+            mode="none" if (fatal_env_error or uncertain_abort_error or fx_paid_blocked or managed_errors) else args.resolve_authors,
             app=args.app,
             auth=args.auth,
             username=args.username,

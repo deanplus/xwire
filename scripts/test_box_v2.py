@@ -182,6 +182,8 @@ class V2Box(unittest.TestCase):
         self.out = self.cand_dir / "bundle.json"
         self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", name,
                      "--start", start.isoformat(), "--end", end.isoformat(), "--prev-cutoff", prev]
+        if prev == "first" and parent_state is None:
+            parent_state = make_parent_state(self.root / "initial.json", revision=0)
         if parent_state is not None:
             self.opts.extend(["--parent-state", str(parent_state)])
         if parent_bundle is not None:
@@ -270,13 +272,15 @@ class V2Box(unittest.TestCase):
     def test_gap_sample_receipt_and_replay(self):
         self.setup_box(hourly=True)
         prev = START - dt.timedelta(minutes=95)
-        pstate = make_parent_state(
-            self.root / "pstate_gap.json",
-            effective_cutoff=prev.isoformat(),
-            report_date="2026-12-25",
-            summary_only=True,
-        )
-        self.new("gap_run", prev.isoformat(), parent_state=pstate)
+        earlier = prev - dt.timedelta(days=1)
+        self.new("parent", start=earlier, end=prev)
+        self.page("list", [], earlier, prev)
+        self.invoke("preview")
+        self.invoke("seal")
+        pstate = make_parent_state(self.root / "pstate_gap.json", bundle_path=self.out,
+                                   brief_path=self.cand_dir / "brief.md")
+        self.new("gap_run", prev.isoformat(), parent_state=pstate,
+                 parent_bundle=self.out, parent_brief=self.cand_dir / "brief.md")
         self.page("list", [tweet(i) for i in range(1, 21)], next_token="secret")
         self.page("list", [tweet(i) for i in range(21, 32)], num=2, pagination_token="secret")
         self.page("gap", [tweet(32, prev), tweet(33, prev)], prev, START)

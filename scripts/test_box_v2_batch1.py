@@ -393,7 +393,7 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             err = run_cli("preview", ["--run-id", "run_ok_1", "--start", START.isoformat(), "--end", END.isoformat(),
-                                      "--prev-cutoff", "first"], ok=False)
+                                      "--prev-cutoff", "unknown"], ok=False)
             self.assertIn("profile lock busy", err)
             self.assertEqual(os.lstat(lock_path).st_ino, lock_ino_before)
         finally:
@@ -440,7 +440,7 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         (state_g1 / "baseline.json").write_text('{"orphaned": true}\n', encoding="utf-8")
         (state_g1 / "baseline.json").chmod(0o400)
         err_g1 = run_cli("preview", ["--run-id", "run_crash_g1", "--start", START.isoformat(), "--end", END.isoformat(),
-                                     "--prev-cutoff", "first"], ok=False)
+                                     "--prev-cutoff", "unknown"], ok=False)
         self.assertIn("interrupted first-generation", err_g1)
         self.assertTrue((state_g1 / "baseline.json").exists())
 
@@ -449,7 +449,7 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
         run_cli("stage-page", ["--run-id", "run_legacy_dirty", "--relpath", rel_list, "--source", str(src_list)])
         (bwd / "shadow" / profile / "runs" / "run_legacy_dirty" / "baseline.json").write_text("{}", encoding="utf-8")
         err_dirty = run_cli("preview", ["--run-id", "run_legacy_dirty", "--start", START.isoformat(),
-                                        "--end", END.isoformat(), "--prev-cutoff", "first"], ok=False)
+                                        "--end", END.isoformat(), "--prev-cutoff", "unknown"], ok=False)
         self.assertIn("legacy or stray control file", err_dirty)
 
         # Abrupt death after each publish syscall, before the parent directory fsync.
@@ -473,7 +473,7 @@ runpy.run_path(script, run_name='__main__')
             run_cli("init-run", ["--run-id", rid])
             run_cli("stage-page", ["--run-id", rid, "--relpath", rel_list, "--source", str(src_list)])
             opts = ["--run-id", rid, "--start", START.isoformat(), "--end", END.isoformat(),
-                    "--prev-cutoff", "first"]
+                    "--prev-cutoff", "unknown"]
             if i:
                 run_cli("preview", opts)
             result = subprocess.run([sys.executable, "-I", "-B", "-c", crash, target, str(BOOTSTRAP),
@@ -490,7 +490,7 @@ runpy.run_path(script, run_name='__main__')
         # 5) Successful gen-1 -> simulated gen-2 crash leaving partial gen_0002 -> current.json stays intact on gen_0001
         #    -> next preview recovers cleanly using intact gen_0001 and commits gen_0003 with immutable baseline!
         p1 = run_cli("preview", ["--run-id", "run_ok_1", "--start", START.isoformat(), "--end", END.isoformat(),
-                                 "--prev-cutoff", "first"])
+                                 "--prev-cutoff", "unknown"])
         self.assertTrue(p1["committed"])
         self.assertEqual(p1["generation"], 1)
         self.assertEqual(stat.S_IMODE(os.lstat(p1["baseline_path"]).st_mode), 0o400)
@@ -516,7 +516,7 @@ runpy.run_path(script, run_name='__main__')
         rel_search = f"site/main_search/{START:%Y%m%dT%H%M%SZ}_{END:%Y%m%dT%H%M%SZ}_p1.json"
         run_cli("stage-page", ["--run-id", "run_ok_1", "--relpath", rel_search, "--source", str(src_search)])
         p3 = run_cli("preview", ["--run-id", "run_ok_1", "--start", START.isoformat(), "--end", END.isoformat(),
-                                 "--prev-cutoff", "first"])
+                                 "--prev-cutoff", "unknown"])
         self.assertEqual(p3["generation"], 3)
         self.assertEqual(p3["plan_status"], "met")
         self.assertEqual(p3["baseline_sha256"], base_sha_1)
@@ -527,7 +527,7 @@ runpy.run_path(script, run_name='__main__')
         brief = base / "brief.md"
         brief.write_text("https://x.com/alice/status/1\nhttps://x.com/alice/status/2\n", encoding="utf-8")
         sealed = run_cli("seal", ["--run-id", "run_ok_1", "--start", START.isoformat(), "--end", END.isoformat(),
-                                  "--prev-cutoff", "first", "--brief", str(brief)])
+                                  "--prev-cutoff", "unknown", "--brief", str(brief)])
         self.assertTrue(sealed["citations_verified"])
         self.assertTrue(Path(sealed["path"]).is_file())
 
@@ -535,11 +535,11 @@ runpy.run_path(script, run_name='__main__')
         run_cli("init-run", ["--run-id", "run_corrupt_ptr"])
         run_cli("stage-page", ["--run-id", "run_corrupt_ptr", "--relpath", rel_list, "--source", str(src_list)])
         pc = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(), "--end", END.isoformat(),
-                                 "--prev-cutoff", "first"])
+                                 "--prev-cutoff", "unknown"])
         pointer = Path(pc["current_path"])
         saved = json.loads(pointer.read_bytes())
         opts = ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(), "--end", END.isoformat(),
-                "--prev-cutoff", "first"]
+                "--prev-cutoff", "unknown"]
         for change in (dict(generation=7), dict(parent_identity={}), dict(choices={"by_ids": ["99"]}),
                        dict(body_digest="0"*64), dict(pages={"list/fake": "0"*64})):
             _write_json(pointer, {**saved, **change})
@@ -552,13 +552,13 @@ runpy.run_path(script, run_name='__main__')
         # Relax baseline mode to 0600 -> must fail closed!
         os.chmod(pc["baseline_path"], 0o600)
         err_mode = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(),
-                                       "--end", END.isoformat(), "--prev-cutoff", "first"], ok=False)
+                                       "--end", END.isoformat(), "--prev-cutoff", "unknown"], ok=False)
         self.assertIn("permission or owner altered", err_mode)
         os.chmod(pc["baseline_path"], 0o400)
         # Truncate current.json -> must fail closed!
         Path(pc["current_path"]).write_text("{CORRUPT", encoding="utf-8")
         err_ptr = run_cli("preview", ["--run-id", "run_corrupt_ptr", "--start", START.isoformat(),
-                                      "--end", END.isoformat(), "--prev-cutoff", "first"], ok=False)
+                                      "--end", END.isoformat(), "--prev-cutoff", "unknown"], ok=False)
         self.assertTrue(bool(err_ptr))
         # Simulate loss of a previously initialized lock, never replace it.
         lock_path.rename(base / "lost.lock")
