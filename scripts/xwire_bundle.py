@@ -596,8 +596,12 @@ def _validate_v3(doc, *, profile=None, date=None, environment=None):
     require("parent_identity" in audit, "missing parent_identity")
     parent_id = audit.get("parent_identity")
     if parent_id is None:
-        require(previous_token == "unknown" and prev_dt is None and audit["sequence"] == 1,
-                "unanchored run requires previous in (first, unknown), prev_cutoff_bj=null, sequence=1")
+        if previous_token in ("first", "unknown"):
+            require(prev_dt is None and audit["sequence"] == 1,
+                    "unanchored initial run requires prev_cutoff_bj=null and sequence=1")
+        else:
+            require(prev_dt is not None and audit["sequence"] >= 2,
+                    "direct parent-bundle continuation requires prev_cutoff_bj and sequence>=2")
     else:
         require(isinstance(parent_id, dict)
                 and is_int(parent_id.get("revision")) and parent_id["revision"] >= 0
@@ -907,35 +911,43 @@ def carry_v3(
             if w.get("kind") in ("unknown_origin", "expired_summary_only"):
                 base_warnings.append(dict(w))
     elif parent_bundle is not None:
-        # Migration/diagnostic seed from a verified v2 bundle when no v3 state existed
-        old_pol = parent_bundle["audit"]["contract_sha256"]
-        for row in parent_bundle["coverage_detail"].get("unscanned_history", []):
-            iv = row.get("interval")
-            if iv is None:
-                base_warnings.append(dict(kind="unknown_origin", source="history", reason="unknown_previous_cutoff"))
-            elif row.get("expired"):
-                expired_raw.append(dict(
-                    source_family=_source_family(row["source"]),
-                    source=row["source"],
-                    query=None,
-                    policy_sha256=old_pol,
-                    earliest_utc=_instant(iv[0]).isoformat(),
-                    latest_utc=_instant(iv[1]).isoformat(),
-                    interval_count=1,
-                    reasons=[row.get("reason", "expired")],
-                    recoverable=False,
-                ))
-            else:
-                active.append(dict(
-                    source_family=_source_family(row["source"]),
-                    source=row["source"],
-                    query=contract["list_query"] if _source_family(row["source"]) in ("list", "counts") else None,
-                    policy_sha256=old_pol,
-                    reason=row.get("reason", "unscanned"),
-                    interval=list(iv),
-                    status="active",
-                    recheck_count=0,
-                ))
+        if parent_bundle.get("bundle_version") == 3:
+            pb_detail = parent_bundle["coverage_detail"]
+            active = [dict(row) for row in pb_detail.get("active_gaps", [])]
+            expired_raw = [dict(row) for row in pb_detail.get("expired_gaps", [])]
+            for w in pb_detail.get("history_warnings", []):
+                if w.get("kind") in ("unknown_origin", "expired_summary_only"):
+                    base_warnings.append(dict(w))
+        else:
+            # Migration/diagnostic seed from a verified v2 bundle when no v3 state existed
+            old_pol = parent_bundle["audit"]["contract_sha256"]
+            for row in parent_bundle["coverage_detail"].get("unscanned_history", []):
+                iv = row.get("interval")
+                if iv is None:
+                    base_warnings.append(dict(kind="unknown_origin", source="history", reason="unknown_previous_cutoff"))
+                elif row.get("expired"):
+                    expired_raw.append(dict(
+                        source_family=_source_family(row["source"]),
+                        source=row["source"],
+                        query=None,
+                        policy_sha256=old_pol,
+                        earliest_utc=_instant(iv[0]).isoformat(),
+                        latest_utc=_instant(iv[1]).isoformat(),
+                        interval_count=1,
+                        reasons=[row.get("reason", "expired")],
+                        recoverable=False,
+                    ))
+                else:
+                    active.append(dict(
+                        source_family=_source_family(row["source"]),
+                        source=row["source"],
+                        query=contract["list_query"] if _source_family(row["source"]) in ("list", "counts") else None,
+                        policy_sha256=old_pol,
+                        reason=row.get("reason", "unscanned"),
+                        interval=list(iv),
+                        status="active",
+                        recheck_count=0,
+                    ))
 
     if previous_token == "unknown":
         base_warnings.append(dict(kind="unknown_origin", source="history", reason="unknown_previous_cutoff"))

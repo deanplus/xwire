@@ -513,11 +513,48 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             "--prev-cutoff", d0_s.isoformat(),
         ], ok=False)
 
-        orphan = subprocess.run([*exec_base, "preview", "--manifest", str(manifest), "--profile", profile,
-                                 "--run-id", "no_parent", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
-                                 "--prev-cutoff", "first"], capture_output=True, text=True)
-        self.assertNotEqual(orphan.returncode, 0)
-        self.assertIn("--parent-state", orphan.stderr)
+        # 1b) Direct mode (without --parent-state): --prev-cutoff first succeeds directly, and
+        #     direct --parent-bundle (+ --parent-brief) continuation succeeds without --parent-state.
+        direct_p0 = subprocess.run([*exec_base, "preview", "--manifest", str(manifest), "--profile", profile,
+                                    "--run-id", "no_parent", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+                                    "--prev-cutoff", "first"], capture_output=True, text=True)
+        self.assertEqual(direct_p0.returncode, 0, direct_p0.stderr + direct_p0.stdout[:300])
+        direct_b0 = root / "direct_b0.md"
+        direct_b0.write_text("https://x.com/alice/status/1\n", encoding="utf-8")
+        self._stage_page(base / "runs/no_parent", "counts/list", _hourly_buckets(d0_s, d0_e, [d0_s]), d0_s, d0_e)
+        self._stage_page(base / "runs/no_parent", "site/main_search", [tweet(1, d0_s)], d0_s, d0_e)
+        subprocess.run([*exec_base, "preview", "--manifest", str(manifest), "--profile", profile,
+                        "--run-id", "no_parent", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+                        "--prev-cutoff", "first"], capture_output=True, text=True, check=True)
+        direct_s0_proc = subprocess.run([*exec_base, "seal", "--manifest", str(manifest), "--profile", profile,
+                                         "--run-id", "no_parent", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+                                         "--prev-cutoff", "first", "--brief", str(direct_b0)],
+                                        capture_output=True, text=True)
+        self.assertEqual(direct_s0_proc.returncode, 0, direct_s0_proc.stderr + direct_s0_proc.stdout[:300])
+        direct_s0 = json.loads(direct_s0_proc.stdout)
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "direct_d1"])
+        wd1 = base / "runs/direct_d1"
+        d1_s = d0_e
+        d1_e = d1_s + DAY
+        self._stage_page(wd1, "list", [tweet(2, d1_s + dt.timedelta(hours=1))], d1_s, d1_e)
+        self._stage_page(wd1, "counts/list", _hourly_buckets(d1_s, d1_e, [d1_s + dt.timedelta(hours=1)]), d1_s, d1_e)
+        self._stage_page(wd1, "site/main_search", [tweet(2, d1_s + dt.timedelta(hours=1))], d1_s, d1_e)
+        direct_p1 = subprocess.run([*exec_base, "preview", "--manifest", str(manifest), "--profile", profile,
+                                    "--run-id", "direct_d1", "--start", d1_s.isoformat(), "--end", d1_e.isoformat(),
+                                    "--prev-cutoff", d0_e.isoformat(), "--parent-bundle", direct_s0["bundle_path"],
+                                    "--parent-brief", direct_s0["brief_path"]], capture_output=True, text=True)
+        self.assertEqual(direct_p1.returncode, 0, direct_p1.stderr + direct_p1.stdout[:300])
+        direct_b1 = root / "direct_b1.md"
+        direct_b1.write_text("https://x.com/alice/status/2\n", encoding="utf-8")
+        direct_s1_proc = subprocess.run([*exec_base, "seal", "--manifest", str(manifest), "--profile", profile,
+                                         "--run-id", "direct_d1", "--start", d1_s.isoformat(), "--end", d1_e.isoformat(),
+                                         "--prev-cutoff", d0_e.isoformat(), "--parent-bundle", direct_s0["bundle_path"],
+                                         "--parent-brief", direct_s0["brief_path"], "--brief", str(direct_b1)],
+                                        capture_output=True, text=True)
+        self.assertEqual(direct_s1_proc.returncode, 0, direct_s1_proc.stderr + direct_s1_proc.stdout[:300])
+        direct_b1_doc = json.loads(Path(json.loads(direct_s1_proc.stdout)["bundle_path"]).read_bytes())
+        self.assertEqual(direct_b1_doc["audit"]["sequence"], 2)
+        bundle.validate(direct_b1_doc, profile=profile, environment="shadow")
 
         # 2) Confirmed Day 0 candidate
         self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "d0"])
@@ -887,6 +924,27 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()):
             seeded = daily.maybe_seed_local_authors(cache_path, enabled=True, profile=prof_cfg)
         self.assertEqual(set(seeded), {"101", "202"})
+
+        # 7) Unmanaged direct mode (no managed_state_file, no .xwire-managed.json):
+        #    accepts verified dated v3 packs directly, rejects candidate.json index & tampered v3 packs.
+        unmanaged_dir = root / "data/grok-packs-direct" / profile
+        unmanaged_dir.mkdir(parents=True)
+        shutil.copy(cand_bundle, unmanaged_dir / "2026-12-26.json")
+        shutil.copy(Path(s["candidate_index_path"]), unmanaged_dir / "candidate.json")
+        tampered_direct = json.loads(cand_bundle.read_bytes())
+        tampered_direct["tweets"][0]["text"] = "tampered"
+        write(unmanaged_dir / "2026-12-25.json", tampered_direct)
+        direct_cfg = {"name": profile, "grok_pack_dir": unmanaged_dir}
+        with contextlib.redirect_stderr(io.StringIO()):
+            direct_authors = daily.collect_authors_from_local_packs(
+                profile=direct_cfg, data_root=root / "data", today_bj=today_bj
+            )
+        self.assertEqual(set(direct_authors), {"101"})
+        with self.assertRaises(SystemExit):
+            daily.collect_authors_from_local_packs(
+                extra_files=[Path(s["candidate_index_path"])], strict_extra=True,
+                profile=direct_cfg, include_default_packs=False, today_bj=today_bj,
+            )
 
 
 if __name__ == "__main__":

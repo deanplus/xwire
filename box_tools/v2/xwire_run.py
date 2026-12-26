@@ -502,9 +502,16 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
                 "summary_only": bool(lc.get("summary_only", False)),
             }
             sequence = lc["sequence"] + 1
+    elif parent_bundle is not None:
+        valid = parent_bundle["coverage_detail"].get("effective_cutoff")
+        require((valid is None and p == "unknown")
+                or (valid is not None and p not in ("first", "unknown") and instant(p) == instant(valid)),
+                "previous effective cutoff changed")
+        require(parent_bundle["report_date"] <= report_date, "parent date regression")
+        sequence = int(parent_bundle["audit"].get("sequence", 1)) + 1
     else:
-        require(p == "unknown", "confirmed --parent-state required for first or explicit prev_cutoff")
-        require(parent_bundle is None, "--parent-bundle requires --parent-state")
+        require(p in ("first", "unknown"),
+                "verified --parent-bundle or --parent-state required for explicit prev_cutoff")
 
     choices_doc, events = choices(work, c, previous)
     files = discover(work)

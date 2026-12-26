@@ -1,7 +1,7 @@
 ## B1. 时间窗、续接与跨日补漏
 
 1. **固定北京时间截止 T**：启动即固定北京时间 `T`（精确到秒），报告日取 `T` 所在北京时间日期。设 `S = T - 24h`，主窗严格为半开区间 `[S, T)`（恰在 `S` 收，恰在 `T` 留给下期）。API 参数转 UTC（RFC3339 `Z`），落盘后一律按原帖 `created_at` 精确滤窗。
-2. **读取上期有效截止 P（仅以 Mac 已确认父状态为准）**：仅从受信父状态（`--parent-state`）确定上期有效截止 `P`、数据父身份与遗留缺口；旧 `exports/` 仅作只读诊断，严禁凭目录最大日期推进正式进度。期内应有双件却缺失则阻断；期外仅存摘要（`summary_only=true`）则按保留 `P` 与缺口续采并标历史不可复验，禁止同日替换。首次确知无历史用 `first`，无法确认用 `unknown`。核对同日旧稿、发送回执与遗留缺口，禁止用文件修改时间代替。
+2. **读取上期有效截止 P（支持直接按上期封存包续采）**：优先从上期已落盘推文包（`--parent-bundle` 及可选 `--parent-brief`）读取上期有效截止 `P` 与遗留缺口；若同时提供可选 `--parent-state` 则按其严格校验。首次确知无历史用 `first`，无法确认上期边界用 `unknown`。禁止用文件修改时间代替有效截止。
 3. **跨日空档与重叠处理**：
    - `P < S`：从已验清单的 `collection_contract.source_queryable_days` 读取各来源天数 D。列表另补 `[max(P, T−D_list 天), S)`，需小时对账时 counts/gap 只查该段与 `[T−D_counts 天, S)` 的交集。空段不采，多日按天拆分，单独统计。来源为 null 时自动扫描最多回看 7×24 小时，更早部分保留为未证实。计数可查但没有对应列表的区间单列未扫；
    - `S < P < T`：仍查本期主窗，重叠段按帖子 ID、事件、版本与状态去重；
@@ -27,7 +27,7 @@
   - 标记 `required: true` 的脚本若缺失、哈希不符、出现 `.pyc`/软链或多余模块，**立即失败阻断**，绝不误报通过；
   - v2 为隔离影子模式（`{{environment}}`），禁止拉取生产版混用。缺旧基线或有未知漂移时停止，绝不能从待验文件自行建立信任。
 - **固定运行 `process_x_pages.py`** {{hourly_reconciliation_b3_note}}。所有命令持稳定锁 `{{box_lock_path}}`。使用 `init-run` 排他创建 `shadow/{{profile}}/runs/<run_id>/` 与 `shadow/{{profile}}/state/<run_id>/`（高熵新 ID）。`runs/<run_id>/` 仅存放 B3 原始页与 `tasks.json`，通过 `stage-page` 同目录暂写、校验并排他安装，只追加、禁止覆盖已冻结页，禁止在 `runs/<run_id>/` 混入控制或派生文件。用 UTC 起止秒命名 `20261225T000000Z_20261226T000000Z_p1.json`，分别存于 list、gap、site/组ID、counts/list、counts/gap；重试废页放 retry；by_ids 下用 batch1_p1.json 等。
-- 先存列表及小时页。每次命令均由任务在 `python3 -I -B` 中先核独立 pin 并执行同一份已验引导器字节，禁止直接运行安装目录脚本。向引导器传 `--exec-process preview --manifest {{manifest_box_target_path}} --profile {{profile}} --run-id ID --start S --end T --prev-cutoff P`。时间带时区。首次须传入明确声明 first 的初始 --parent-state，无法确认用 unknown。期内续采须同时传 --parent-state、--parent-bundle 和 --parent-brief。派生与控制件统一写入 `shadow/{{profile}}/state/<run_id>/`（首代 `baseline.json` 先设 0400、核权限与摘要、刷盘并排他安装；新一代 `gen_NNNN/{summary.json,digest.md,snapshot.json}` 全部就绪后最后原子替换 `current.json` 并同步父目录）。写日报与读摘要**只从本次 `preview` 成功返回的 `digest_path` 与 `summary_path`（即已提交 `current.json` 指向代）读取**。首代中断、孤立基线、`current.json` 损坏或冻结页被改时保留现场并换新 `run_id`；后续代失败仅在上一代 `current.json`、0400 基线与全部已登记输入完整可核时忽略未发布派生件继续。更换主列表页、窗口或策略须新开运行。无原运行及同窗证据禁止复用。
+- 先存列表及小时页。每次命令均由任务在 `python3 -I -B` 中先核独立 pin 并执行同一份已验引导器字节，禁止直接运行安装目录脚本。向引导器传 `--exec-process preview --manifest {{manifest_box_target_path}} --profile {{profile}} --run-id ID --start S --end T --prev-cutoff P`。时间带时区。首次直接传 `--prev-cutoff first`，无法确认上期边界传 `unknown`；续采可直接传 `--parent-bundle 上期包.json`（及可选 `--parent-brief 上期稿.md`），无需额外 Mac 接收服务（若提供可选 `--parent-state` 亦兼容）。派生与控制件统一写入 `shadow/{{profile}}/state/<run_id>/`（首代 `baseline.json` 先设 0400、核权限与摘要、刷盘并排他安装；新一代 `gen_NNNN/{summary.json,digest.md,snapshot.json}` 全部就绪后最后原子替换 `current.json` 并同步父目录）。写日报与读摘要**只从本次 `preview` 成功返回的 `digest_path` 与 `summary_path`（即已提交 `current.json` 指向代）读取**。首代中断、孤立基线、`current.json` 损坏或冻结页被改时保留现场并换新 `run_id`；后续代失败仅在上一代 `current.json`、0400 基线与全部已登记输入完整可核时忽略未发布派生件继续。更换主列表页、窗口或策略须新开运行。无原运行及同窗证据禁止复用。
 - 通过 `stage-page --relpath tasks.json --source 临时文件` 将动态选择写入 `runs/<run_id>/tasks.json`，预览登记后只可追加。例 `{"selected":[],"omitted":{},"extra":[],"by_ids":[],"adjustments":{}}`。主窗列表分页与必需对账满足则跳过 list_gap，否则逐子组列入 selected 或在 omitted 填原因。extra 填允许追加的组名，目录用组名后加 _extra。热点策略另加 `"hotspots":{"hot_1":{"event":"事件名","query":"查询式"}}`，每式独立目录，通常 3–5 件，0–2 件须在 reason 说明。先登记再执行，禁止事后补登记。by_ids 使用字符串 ID。工具消息明示的时间偏移或截断在 adjustments 以相对页路径为键填 start_time、end_time 或 truncated，禁止改原页。每次新增后再 preview。
 - 分栏写明列表、搜索抽样、热点、补漏、对账、活动缺口、过期缺口、历史警示与窗外补读。区分当期 `plan_status`（仅看本期必需任务与选择）、实际 `run_status`（含尾页、无回显与未结历史）与 `history_status`；无时间回显时即使桶数相符也保留 `rechecked_unverified`，既不伪称补齐也不永久锁住当期计划；各来源可查期限（`source_queryable_days`）与北京时间 7 日保留期独立核算，未经实测核实的来源保留 `horizon_unverified` 而非默认按 7 天标为不可恢复。任何 failed 不成稿，主列表无有效内容不推进有效截止（明确零计数空响应单独处理）。历史诊断参数 --export-bundle 不得用于 v2。
 
@@ -40,10 +40,10 @@
 
 ## B5. 交付检查、防覆盖归档与推文包导出
 
-1. **稿后一次封存为候选（bundle_version=3）**。使用 preview 的同一组参数（含 `--parent-state` / `--parent-bundle` / `--parent-brief`）将动作改为 seal，加 `--brief 最终稿.md`。脚本重验 `state/<run_id>/current.json`、0400 `baseline.json`、父状态、合约与同一批输入原字节，并只从本次推文及独立窗外证据运行 check_links.py 和 check_authors.py。产物仅写入 `shadow/{{profile}}/candidates/<run_id>/{brief.md,bundle.json,candidate.json}`（索引 `candidate.json` 最后原子发布），绝不直接写 `exports/` 或正式目录；同 ID 仅允许幂等回读已验相同候选。未通过先补证重新预览或修稿。严禁借用历史素材核验。候选成功、传输、Mac 接收、Wiki 交付与聊天通知分别记录。只从本次成功输出取包与整文件哈希，失败不得沿用上次输出。
-2. **正式交付仅在实站验收及另行启用后执行**。影子模式到此停止。启用前必须分别实测原页、小时页、工具边界、包大小余量、单次复制、明确不存在与读取失败、回读和两条链同日演练。任一未证实均保持旧生产版本。
-3. **同日防覆盖**。Box 同 profile 从封存至同步全程串行，重查上次基线。首次必须明确目标不存在。重跑先用 CopyToBox 读旧包和旧稿，另存核验哈希，手改稿不得覆盖。截止倒退、新增缺口、旧 ID、出处或证据丢失、无法确认单写者、状态不明或读取失败均仅留 Box 或另存 YYYY-MM-DD.partial.json。不得混窗。
-4. **分别报告**。先将日报用 CopyFromBox 写到 Mac Wiki `{{reports_subdir}}/YYYY-MM-DD.md`，再用 CopyToBox 回读核对。Mac 离线只允许日报写授权备用 Drive 并回读。推文包单次 CopyFromBox 直写 `{{grok_pack_dir_display}}/YYYY-MM-DD.json`，用 CopyToBox 回读比整文件 SHA-256。无回读即未确认。拒绝、超限、超时或损坏不重试，保留 Box 文件并报告，禁止截短或拆传。两者不保证原子性，恢复须另行用核验过的旧副本。不得回填原稿。保留北京时间当天和前 6 天，只清理受管包，未同步到期前告警。
+1. **稿后一次封存为候选（bundle_version=3）**。使用 preview 的同一组参数将动作改为 seal，加 `--brief 最终稿.md`。脚本重验 `state/<run_id>/current.json`、0400 `baseline.json`、合约与同一批输入原字节，并只从本次推文及独立窗外证据运行 check_links.py 和 check_authors.py。产物写入 `shadow/{{profile}}/candidates/<run_id>/{brief.md,bundle.json,candidate.json}`（索引 `candidate.json` 最后原子发布）；同 ID 仅允许幂等回读已验相同候选。未通过先补证重新预览或修稿。严禁借用历史素材核验。封存、直写回读与聊天通知分别记录，只从本次成功输出取包与整文件哈希，失败不得沿用上次输出。
+2. **正式交付仅在启用后执行**。影子模式到此停止，未切换生产前仍保持旧生产版本。
+3. **直写前防覆盖检查**。写入 Mac 目标文件前，先用 `CopyToBox` 探测目标路径：仅当明确返回 `source file not found`（目标不存在）时才新建写入；若目标已存在或返回权限错误/未知错误，不得盲目覆盖（尤其不得覆盖手改稿），应先回读比对或另存保留并在聊天报告。
+4. **直写与回读校验**。启用正式交付后，直接将日报用 `CopyFromBox` 写到 Mac Wiki `{{reports_subdir}}/YYYY-MM-DD.md` 并用 `CopyToBox` 回读核对 SHA-256；Mac 离线时仅允许日报写授权备用 Drive 并回读。推文包单次 `CopyFromBox` 直写 `{{grok_pack_dir_display}}/YYYY-MM-DD.json` 并用 `CopyToBox` 回读比整文件 SHA-256。无回读即未确认；拒写、超限、超时或损坏保留 Box 候选并报告。保留北京时间当天和前 6 天。
 
 ## B6. 复盘建议与单向发布纪律（严禁反向写回）
 

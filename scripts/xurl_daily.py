@@ -2062,18 +2062,21 @@ def _seed_pack(
                 raise ValueError("missing or invalid explicit pack date")
     if is_bundle:
         bv = obj.get("bundle_version")
-        if bv == 3 or "delivery_status" in obj or "candidate_sealed" in obj:
-            if not eff_policy or not eff_policy.get("managed"):
-                raise ValueError("v3 bundle import requires confirmed managed state.json")
-            if eff_policy.get("error") or eff_policy.get("state") is None:
-                raise ValueError(f"managed control state unavailable: {eff_policy.get('error')}")
-            xwire_bundle.verify_managed_pack_against_state(
-                raw_bytes,
-                obj,
-                eff_policy["state"],
-                report_date=path.stem if auto else None,
-                today_bj=today_bj,
-            )
+        if "delivery_status" in obj or "candidate_sealed" in obj:
+            raise ValueError("candidate index JSON cannot be imported as author pack")
+        if bv == 3:
+            if eff_policy and eff_policy.get("managed"):
+                if eff_policy.get("error") or eff_policy.get("state") is None:
+                    raise ValueError(f"managed control state unavailable: {eff_policy.get('error')}")
+                xwire_bundle.verify_managed_pack_against_state(
+                    raw_bytes,
+                    obj,
+                    eff_policy["state"],
+                    report_date=path.stem if auto else None,
+                    today_bj=today_bj,
+                )
+            else:
+                xwire_bundle.validate(obj, profile=profile, date=path.stem if auto else None)
             return {"tweets": obj["tweets"]}
         if bv == 2:
             xwire_bundle.validate(obj, profile=profile, date=path.stem if auto else None)

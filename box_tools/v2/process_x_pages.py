@@ -760,8 +760,22 @@ def _load_parent_inputs(args: argparse.Namespace, manifest: dict[str, object], p
             raw_pbr = read(args.parent_brief)
             require(sha(raw_pbr) == lc["brief_sha256"], "parent brief SHA-256 mismatch against parent state")
     else:
-        require(args.parent_bundle is None and args.parent_brief is None,
-                "--parent-bundle and --parent-brief require --parent-state")
+        if args.parent_bundle is not None:
+            raw_pb = read(args.parent_bundle)
+            pb_doc = loads(raw_pb)
+            bv = pb_doc.get("bundle_version") if isinstance(pb_doc, dict) else None
+            require(bv in (2, 3), "parent bundle must be version 2 or 3")
+            parent_bundle = pack.validate(
+                pb_doc,
+                profile=args.profile,
+                environment=c["environment"] if bv == 3 else None,
+            )
+            if args.parent_brief is not None:
+                raw_pbr = read(args.parent_brief)
+                require(sha(raw_pbr) == parent_bundle["verification"]["brief_sha256"],
+                        "parent brief SHA-256 mismatch against parent bundle")
+        else:
+            require(args.parent_brief is None, "--parent-brief requires --parent-bundle")
     return parent_state, parent_bundle
 
 
