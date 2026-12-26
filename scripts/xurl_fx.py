@@ -1095,7 +1095,10 @@ def fetch_handle_timelines(
         if err is not None or parsed is None:
             err_str = err or "unknown"
             errors[h] = err_str
-            if err_str.startswith("contract_error:"):
+            if not (err_str in {"rate_limited", "deadline", "timeout", "transport",
+                                 "retry_exhausted", "http_404", "http_410"}
+                    or err_str in {f"http_{code}" for code in _RETRY_HTTP}
+                    or err_str in {f"curl_{code}" for code in _RETRY_CURL}):
                 contract_error_handles.append(h)
             else:
                 failed_handles.append(h)

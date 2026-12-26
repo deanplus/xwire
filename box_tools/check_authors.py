@@ -145,7 +145,9 @@ def _collect_users_pass1(payload: object, users: dict[str, str]) -> None:
         assert isinstance(u, dict)
         clean = str(u["username"]).strip().lstrip("@").lower()
         if clean and clean != "i":
-            users[str(u["id"])] = clean
+            uid = str(u["id"])
+            # Keep conflicts sticky across pages, even if a later row repeats a handle.
+            users[uid] = clean if users.get(uid, clean) == clean else "!conflict"
 
     if isinstance(payload, list):
         for item in payload:
@@ -241,6 +243,8 @@ def _collect_tweet_handles_pass2(
         _add_handle(tid, tw.get("username"))
         author_obj = tw.get("author")
         if isinstance(author_obj, dict):
+            if tw.get("author_id") and author_obj.get("id") and str(tw["author_id"]) != str(author_obj["id"]):
+                _add_handle(tid, "!conflict")
             _add_handle(tid, author_obj.get("username"))
             _add_handle(tid, author_obj.get("screen_name"))
         fx_author = tw.get("fx_author")
@@ -343,8 +347,15 @@ def main(argv: list[str] | None = None) -> None:
         _collect_users_pass1(obj, users)
 
     id_to_handles: dict[str, set[str]] = {}
+    author_ids: dict[str, str] = {}
     for obj in objs:
         _collect_tweet_handles_pass2(obj, users, id_to_handles)
+        for row in _iter_fetched_tweets(obj):
+            tid = str(row["id"])
+            author = row.get("author")
+            aid = row.get("author_id") or (author.get("id") if isinstance(author, dict) else None)
+            if aid and author_ids.setdefault(tid, str(aid)) != str(aid):
+                id_to_handles.setdefault(tid, set()).add("!conflict")
 
     brief_text = brief_path.read_text(encoding="utf-8")
     mismatches: list[dict[str, str]] = []
@@ -368,7 +379,7 @@ def main(argv: list[str] | None = None) -> None:
             expected = id_to_handles.get(tid)
             if not expected:
                 unverified_pairs.append({"status_id": tid, "brief_handle": handle})
-            elif handle.lower() not in expected:
+            elif expected != {handle.lower()}:
                 mismatches.append(
                     {
                         "status_id": tid,

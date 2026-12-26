@@ -44,6 +44,7 @@ import xurl_credits
 import xurl_fx
 import xurl_fx_runs
 import xwire_config
+import xwire_bundle
 
 TZ_BJ = dt.timezone(dt.timedelta(hours=8))
 
@@ -1922,6 +1923,24 @@ def _extract_authors_from_json_obj(
             }
 
 
+def _seed_pack(path, *, profile=None, auto=True):
+    if path.is_symlink() or not path.is_file() or (auto and path.parent.is_symlink()):
+        raise ValueError("not a regular pack")
+    if auto:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", path.name):
+            return None
+        dt.date.fromisoformat(path.stem)
+    obj = xwire_bundle.loads(path.read_bytes())
+    if isinstance(obj, dict) and xwire_bundle.MARKERS.intersection(obj):
+        xwire_bundle.validate(obj, profile=profile, date=path.stem if auto else None)
+        return {"tweets": obj["tweets"]}
+    if auto and isinstance(obj, dict):
+        if (obj.get("profile", profile) != profile or obj.get("report_date", path.stem) != path.stem
+                or obj.get("run_status", "partial") not in ("partial", "complete", "empty")):
+            raise ValueError("legacy pack identity/status mismatch")
+    return obj
+
+
 def collect_authors_from_local_packs(
     wiki_root: Path | None = None,
     extra_files: list[Path] | None = None,
@@ -1937,7 +1956,7 @@ def collect_authors_from_local_packs(
     now_iso = dt.datetime.now(TZ_BJ).isoformat(timespec="seconds")
     scan_data_root = data_root if data_root is not None else DATA_ROOT
 
-    dir_pairs: list[tuple[Path | None, Path | None]] = []
+    dir_pairs: list[tuple[Path | None, Path | None, str]] = []
     if include_default_packs is False or (
         include_default_packs is None
         and wiki_root is None
@@ -1991,19 +2010,19 @@ def collect_authors_from_local_packs(
                 )
                 if key not in seen_pair_keys:
                     seen_pair_keys.add(key)
-                    dir_pairs.append((new_d, leg_d))
+                    dir_pairs.append((new_d, leg_d, pname))
         else:
             if scan_data_root is not None:
                 for rel_new, rel_old in (("grok-packs/crypto", "tmp/grok-crypto"), ("grok-packs/ai", "tmp/grok-ai")):
-                    dir_pairs.append((scan_data_root / rel_new, (wiki_root / rel_old) if wiki_root is not None else None))
+                    dir_pairs.append((scan_data_root / rel_new, (wiki_root / rel_old) if wiki_root is not None else None, Path(rel_new).name))
             elif wiki_root is not None:
                 for rel_old in ("tmp/grok-crypto", "tmp/grok-ai"):
-                    dir_pairs.append((None, wiki_root / rel_old))
+                    dir_pairs.append((None, wiki_root / rel_old, rel_old.split("-")[-1]))
 
     # 1. Scan new DATA_ROOT packs first; record filenames so legacy packs only fill missing batches.
     batch_names_by_new_dir: dict[Path, set[str]] = {}
-    new_batches_by_pair: list[tuple[Path | None, set[str]]] = []
-    for new_d, leg_d in dir_pairs:
+    new_batches_by_pair: list[tuple[Path | None, set[str], str]] = []
+    for new_d, leg_d, pname in dir_pairs:
         batch_names: set[str] = set()
         if new_d is not None and new_d.exists():
             r_new = new_d.resolve()
@@ -2013,16 +2032,17 @@ def collect_authors_from_local_packs(
                 for p in sorted(new_d.glob("*.json")):
                     batch_names.add(p.name)
                     try:
-                        obj = json.loads(p.read_text(encoding="utf-8"))
-                    except Exception:
+                        obj = _seed_pack(p, profile=pname)
+                    except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+                        print(f"[WARN] Ignoring author pack {p.name}: {exc}", file=sys.stderr)
                         continue
                     _extract_authors_from_json_obj(obj, collected, now_iso)
                 batch_names_by_new_dir[r_new] = batch_names
-        new_batches_by_pair.append((leg_d, batch_names))
+        new_batches_by_pair.append((leg_d, batch_names, pname))
 
     # 2. Read-only legacy fallback: only for batches absent in new dir, and never overwrite new-pack authors.
     seen_leg_dirs: set[Path] = set()
-    for leg_d, new_batch_names in new_batches_by_pair:
+    for leg_d, new_batch_names, pname in new_batches_by_pair:
         if leg_d is None or not leg_d.exists():
             continue
         r_leg = leg_d.resolve()
@@ -2033,8 +2053,9 @@ def collect_authors_from_local_packs(
             if p.name in new_batch_names:
                 continue
             try:
-                obj = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:
+                obj = _seed_pack(p, profile=pname)
+            except (OSError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+                print(f"[WARN] Ignoring legacy author pack {p.name}: {exc}", file=sys.stderr)
                 continue
             leg_tmp: dict[str, dict[str, str]] = {}
             _extract_authors_from_json_obj(obj, leg_tmp, now_iso)
@@ -2045,7 +2066,7 @@ def collect_authors_from_local_packs(
     # 3. Explicit --from-file extras
     for ef in extra_files or []:
         try:
-            obj = json.loads(ef.read_text(encoding="utf-8"))
+            obj = _seed_pack(ef, auto=False)
         except Exception as exc:
             if strict_extra:
                 sys.exit(f"Failed to read author seed file {ef}: {exc}")
@@ -4162,8 +4183,10 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
 
         fx_hybrid_summary: dict[str, Any] | None = None
         fx_group_res: dict[str, Any] | None = None
+        fx_paid_blocked = False
+        fx_refuse_first = False
         fx_fallback_cap_aborted = False
-        fx_fallback_cap_reason = ""
+        fx_block_reason = ""
         if (
             list_backend == "fx-hybrid"
             and mode in ("full", "list-only", "bot-only")
@@ -4244,9 +4267,12 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             if len(fallback_handles) > max_fallback_handles:
                 fx_fallback_cap_aborted = True
                 skipped_fallback_handles = list(fallback_handles)
-                fx_fallback_cap_reason = (
+                fx_block_reason = (
                     f"fx_hybrid_fallback_cap_exceeded({len(fallback_handles)}>{max_fallback_handles})"
                 )
+            elif fx_contract_errors:
+                skipped_fallback_handles = list(fallback_handles)
+                fx_block_reason = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
             elif fallback_handles:
                 batch_size = 10
                 list_filter_str = profile.get("list_filter", "-is:reply -is:retweet").strip()
@@ -4270,6 +4296,13 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     )
                 planned_tasks = fb_tasks + planned_tasks
 
+            # A pure free, explicitly author-disabled first run can still be merged.
+            # Suppressing a planned paid stage must never produce a reusable baseline.
+            fx_paid_blocked = bool(fx_contract_errors) or fx_fallback_cap_aborted
+            fx_refuse_first = fx_paid_blocked and bool(
+                fx_fallback_cap_aborted or planned_tasks or fallback_handles
+                or args.resolve_authors != "none" or not fx_tweets
+            )
             fx_page_files: list[str] = []
             fx_page_sha256s: dict[str, str] = {}
             roster_comp_str = str(fx_roster_meta.get("roster_completeness") or "unknown")
@@ -4303,7 +4336,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 fx_pages = 1
                 if fx_fallback_cap_aborted:
                     fx_status = "partial"
-                    fx_stop = fx_fallback_cap_reason
+                    fx_stop = fx_block_reason
                 elif fx_contract_errors:
                     fx_status = "partial"
                     fx_stop = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
@@ -4321,7 +4354,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 fx_pages = 0
                 fx_status = "failed"
                 if fx_fallback_cap_aborted:
-                    fx_stop = fx_fallback_cap_reason
+                    fx_stop = fx_block_reason
                 elif fx_contract_errors:
                     fx_stop = f"fx_hybrid_contract_error({len(fx_contract_errors)}_handles)"
                 elif fallback_handles:
@@ -4366,6 +4399,9 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 "rate_limited": bool(fx_res["rate_limited"]),
                 "max_fallback_handles": max_fallback_handles,
                 "fallback_cap_exceeded": fx_fallback_cap_aborted,
+                "paid_blocked": fx_paid_blocked,
+                "paid_block_reason": fx_block_reason or None,
+                "suppressed_author_mode": args.resolve_authors if fx_paid_blocked else None,
                 "skipped_fallback_handles": skipped_fallback_handles,
                 "fallback_batches": fallback_batches,
                 "free_tweets_count": len(fx_tweets),
@@ -4382,9 +4418,10 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         planned_results: list[dict[str, Any]] = []
         fatal_env_error: str | None = None
         uncertain_abort_error: str | None = None
-        if fx_fallback_cap_aborted:
+        if fx_paid_blocked:
+            skip_status = "skipped_fx_fallback_cap" if fx_fallback_cap_aborted else "skipped_fx_contract"
             print(
-                f"[ABORT] {fx_fallback_cap_reason}; skipping all {len(planned_tasks)} remaining "
+                f"[ABORT] {fx_block_reason}; skipping all {len(planned_tasks)} remaining "
                 f"paid task(s) and paid author lookups (0 reservations, 0 paid X requests)",
                 file=sys.stderr,
             )
@@ -4400,8 +4437,8 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     "raw_count": 0,
                     "out_of_window_dropped": 0,
                     "malformed_count": 0,
-                    "status": "skipped_fx_fallback_cap",
-                    "stop_reason": f"skipped_fx_fallback_cap:{fx_fallback_cap_reason}",
+                    "status": skip_status,
+                    "stop_reason": f"{skip_status}:{fx_block_reason}",
                     "has_more_token": False,
                     "partial_errors_count": 0,
                     "recorded_at_utc": None,
@@ -4484,7 +4521,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
         fresh_results = ([fx_group_res] if fx_group_res is not None else []) + planned_results
         succeeded_fresh = [r for r in fresh_results if r["pages"] > 0]
         failed_fresh = [r for r in fresh_results if r["status"] == "failed"]
-        has_abort_signal = any(
+        has_abort_signal = fx_refuse_first or any(
             bool(r.get("uncertain_outcome"))
             or bool(r.get("fallback_cap_exceeded"))
             or r.get("status") == "skipped_fx_fallback_cap"
@@ -4501,6 +4538,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 "skipped_budget",
                 "skipped_fatal_env",
                 "skipped_uncertain_outcome",
+                "skipped_fx_contract",
                 "skipped_fx_fallback_cap",
             )
             or str(r.get("stop_reason", "")).startswith("error:")
@@ -4548,6 +4586,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                 "profile": profile["name"],
                 "report_date": report_date,
                 "run_status": fail_kind,
+                "fx_hybrid": fx_hybrid_summary,
                 "cutoff_bj": cutoff.isoformat(),
                 "groups": [
                     {k: v for k, v in g.items() if k not in ("tweets", "fatal_env", "uncertain_outcome")}
@@ -4589,7 +4628,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             cache_updates=cache_updates,
             ledger=ledger,
             budget_usd=author_budget_usd,
-            mode="none" if (fatal_env_error or uncertain_abort_error or fx_fallback_cap_aborted) else args.resolve_authors,
+            mode="none" if (fatal_env_error or uncertain_abort_error or fx_paid_blocked) else args.resolve_authors,
             app=args.app,
             auth=args.auth,
             username=args.username,
@@ -4619,6 +4658,7 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     "skipped_gap",
                     "skipped_fatal_env",
                     "skipped_uncertain_outcome",
+                    "skipped_fx_contract",
                     "skipped_fx_fallback_cap",
                 )
                 or g.get("has_more_token")
@@ -5786,6 +5826,7 @@ def cmd_merge(profile: dict[str, Any], args: argparse.Namespace) -> None:
                     "skipped_gap",
                     "skipped_fatal_env",
                     "skipped_uncertain_outcome",
+                    "skipped_fx_contract",
                     "skipped_fx_fallback_cap",
                 )
                 or g.get("has_more_token")

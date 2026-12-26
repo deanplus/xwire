@@ -5280,7 +5280,7 @@ def _credit_regressions(core):
         root = Path(d)
         scripts = root/"tmp"/"py-scripts"
         scripts.mkdir(parents=True)
-        for name in ("xurl_daily.py", "xurl_crypto_daily.py", "xurl_credits.py", "xurl_fx.py", "xurl_fx_runs.py", "xwire_config.py"):
+        for name in ("xurl_daily.py", "xurl_crypto_daily.py", "xurl_credits.py", "xurl_fx.py", "xurl_fx_runs.py", "xwire_config.py", "xwire_bundle.py"):
             shutil.copyfile(Path(core.__file__).with_name(name), scripts/name)
         prof_dir = scripts.parent / "profiles"
         prof_dir.mkdir(parents=True, exist_ok=True)

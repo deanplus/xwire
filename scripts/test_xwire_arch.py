@@ -44,6 +44,7 @@ import xurl_credits
 import xurl_daily
 import xurl_fx
 import xwire_config
+from test_xwire_v2 import V2Safety
 
 _X_SCHEME = "https://" + "x.com"
 
