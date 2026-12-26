@@ -76,6 +76,11 @@ def preflight(path, *, bind_runtime=True):
             require(mapped.resolve() == HERE / (name + ".py"), "mixed runtime")
         files[name] = content
     require(digest(c).encode() in files["prompt"], "mixed prompt")
+    if not bind_runtime:
+        # Offline manifests are evidence, never an authority to execute downloaded dependencies.
+        for name in ("check_links", "check_authors"):
+            require(files[name] == read(HERE / (name + ".py")), "untrusted checker version")
+        return m, {}
     return m, {n: module(n, files[n]) for n in ("check_links", "check_authors", "legacy_pages")}
 
 
@@ -87,12 +92,12 @@ def check(tools, doc, brief):
 
 def verify(args):
     if args.manifest:
-        m, tools = preflight(args.manifest, bind_runtime=False)
+        m, _ = preflight(args.manifest, bind_runtime=False)
         profile = m["profile"]
         require(args.profile is None or args.profile == profile, "profile mismatch")
     else:
-        tools = {n: module(n, read(HERE / (n + ".py"))) for n in ("check_links", "check_authors")}
         profile = args.profile
+    tools = {n: module(n, read(HERE / (n + ".py"))) for n in ("check_links", "check_authors")}
     raw = read(args.bundle)
     doc = pack.validate(loads(raw), profile=profile, date=args.date)
     if args.manifest:

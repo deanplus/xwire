@@ -44,6 +44,7 @@ def guard(old, new):
             and gaps(new) <= gaps(old) and (old["run_status"] == "partial" or new["run_status"] != "partial"),
             "same-day coverage regression")
     incoming = {r["id"]: r for r in new["tweets"] + new["evidence_tweets"]}
+    require(old["audit"]["contract_sha256"] == new["audit"]["contract_sha256"], "policy changed on rerun")
     for zone in ("tweets", "evidence_tweets"):
         for r in old[zone]:
             newer = incoming.get(r["id"])
@@ -404,6 +405,8 @@ def evaluate(args, work, manifest, lib, last, previous):
     files = discover(work)
     frozen = previous["choices"] if previous else {}
     for tag in files:
+        if tag in {g["id"] for g in c["groups"] if g["when"] == "list_gap"}:
+            require(tag in frozen.get("selected", []), "preview conditional selection first")
         if tag.startswith("hot_"):
             require(tag in frozen.get("hotspots", {}), "preview hotspot selection first")
         if tag.endswith("_extra"):
@@ -474,9 +477,29 @@ def evaluate(args, work, manifest, lib, last, previous):
     for row in ev.rows.values():
         in_window = start <= instant(row["created_at_utc"]) < end
         (tweets if in_window else evidence).append(row)
+    if last and last["report_date"] == end.astimezone(BJ).date().isoformat():
+        # On a rolling same-day window, bind freshly re-read IDs to their prior list/site origins.
+        # Never copy missing posts or count these historical sources as current observations.
+        prior = {r["id"]: r for r in last["tweets"] + last["evidence_tweets"]}
+        retained = set()
+        for r in evidence:
+            old = prior.get(r["id"])
+            if not old or "by_ids" not in r["sources"]:
+                continue
+            for origin in old["origins"]:
+                if origin not in r["origins"]:
+                    r["origins"].append(origin)
+                    retained.add((origin["source"], origin["page_sha256"]))
+                if origin["source"] not in r["sources"]:
+                    r["sources"].append(origin["source"])
+        for page in last["audit"]["pages"]:
+            key = (page["task"], page["sha256"])
+            if key in retained:
+                ev.pages.append(dict(page, prior_run=page.get("prior_run", last["audit"]["run_id"])))
+                retained.remove(key)
     status = "partial" if incomplete else "complete" if tweets else "empty"
     fixed = dict(manifest=digest(manifest), start=args.start, end=args.end, prev=p, run=args.run_id,
-                 last=digest(last), main={r["path"]: r["sha256"] for r in ev.pages if r["task"] == "list"})
+                 last=digest(last), main={r["path"]: r["sha256"] for r in ev.pages if r["task"] == "list" and "prior_run" not in r})
     detail = dict(version=2, plan_status=plan, tasks=tasks, unscanned_history=history_rows,
                   effective_cutoff=(end if tasks[0]["valid_content"] else prev).astimezone(BJ).isoformat()
                   if tasks[0]["valid_content"] or prev else None,
