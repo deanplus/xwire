@@ -45,7 +45,9 @@ xurl:
 
 # 4) Grok Box 免费采集、依赖与编辑规则（仅 render_prompt.py 读取）
 grok_box:
-  box_workdir: "/home/box/example-daily"
+  environment: "shadow"
+  release_id: "r1"
+  box_workdir: "/home/box/xwire/shadow/example_ai"
   box_prompt_filename: "grok-bot-example.md"
   mac_machine_id: "00000000-0000-0000-0000-000000000000"
   chat_target: "Example Daily Bot"
@@ -70,42 +72,42 @@ grok_box:
   runtime_deps:
     - name: process_x_pages
       source_in_repo: "box_tools/v2/process_x_pages.py"
-      box_target_path: "/home/box/example-daily/scripts/process_x_pages.py"
+      box_target_path: "/home/box/xwire/shadow/example_ai/releases/r1/scripts/process_x_pages.py"
       required: true
       fallback_policy: "none_fail_closed"
-      cli_contract: "由 process_x_pages.py preview / seal 统一调用，详见 B3"
+      cli_contract: "由 process_x_pages.py init-run / stage-page / preview / seal 统一调用，详见 B3"
     - name: check_links
       source_in_repo: "box_tools/v2/check_links.py"
-      box_target_path: "/home/box/example-daily/tools/check_links.py"
+      box_target_path: "/home/box/xwire/shadow/example_ai/releases/r1/tools/check_links.py"
       required: true
       fallback_policy: "none_fail_closed"
       cli_contract: "由 process_x_pages.py preview / seal 统一调用，详见 B3"
     - name: check_authors
       source_in_repo: "box_tools/v2/check_authors.py"
-      box_target_path: "/home/box/example-daily/tools/check_authors.py"
+      box_target_path: "/home/box/xwire/shadow/example_ai/releases/r1/tools/check_authors.py"
       required: true
       fallback_policy: "none_fail_closed"
       cli_contract: "由 process_x_pages.py preview / seal 统一调用，详见 B3"
     - name: xwire_bundle
       source_in_repo: "scripts/xwire_bundle.py"
-      box_target_path: "/home/box/example-daily/scripts/xwire_bundle.py"
+      box_target_path: "/home/box/xwire/shadow/example_ai/releases/r1/scripts/xwire_bundle.py"
       required: true
       fallback_policy: "none_fail_closed"
     - name: xwire_run
       source_in_repo: "box_tools/v2/xwire_run.py"
-      box_target_path: "/home/box/example-daily/scripts/xwire_run.py"
+      box_target_path: "/home/box/xwire/shadow/example_ai/releases/r1/scripts/xwire_run.py"
       required: true
       fallback_policy: "none_fail_closed"
     - name: legacy_pages
       source_in_repo: "box_tools/process_x_pages.py"
-      box_target_path: "/home/box/example-daily/scripts/legacy_pages.py"
+      box_target_path: "/home/box/xwire/shadow/example_ai/releases/r1/scripts/legacy_pages.py"
       required: true
       fallback_policy: "none_fail_closed"
   editorial:
     max_chars: 3200
     audience: "面向示例读者的 15 分钟中文日报"
     schedule_prompt: |
-      为示例读者生成最近 24 小时的中文日报。启动时固定北京时间截止，只从单文件 `/home/box/example-daily/grok-bot-example.md` 读取规则。
+      为示例读者生成最近 24 小时的中文日报。启动时固定北京时间截止，先用受信标准库隔离校验独立引导器（SHA-256 见发布索引），再以 `python3 -I -B` 启动并核验发布集后，只从单文件 `{{prompt_box_target_path}}` 读取规则。
     focus_topics:
       - "模型与工程发布"
       - "开源工具与复现"

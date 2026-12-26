@@ -35,6 +35,9 @@ HANDLE_RE = re.compile(r"\A[A-Za-z0-9_]{1,15}\Z")
 LIST_ID_RE = re.compile(r"\A[0-9]{1,24}\Z")
 TAG_PREFIX_RE = re.compile(r"\A[A-Za-z0-9_-]{1,48}\Z")
 PROFILE_NAME_RE = re.compile(r"\A[A-Za-z0-9_-]{1,48}\Z")
+RELEASE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+ALLOWED_V2_ENVIRONMENTS = ("shadow",)
+BOOTSTRAP_PROTOCOL_VERSION = 1
 
 
 class ConfigError(ValueError):
@@ -241,19 +244,44 @@ def box_contract(profile):
               and g["extra_order"] != g["sort_order"] and g.get("max_results", limit) == limit, gid)
         groups.append({k: g[k] for k in ("id", "when", "kind", "pages", "query", "sort_order", "extra_order")})
     deps = {d["name"]: d for d in box["runtime_deps"]}
+    release_id = box.get("release_id")
+    check(isinstance(release_id, str) and bool(RELEASE_ID_RE.fullmatch(release_id)), "release_id")
+    environment = box.get("environment")
+    check(environment in ALLOWED_V2_ENVIRONMENTS, "environment")
+    workdir = box["box_workdir"]
+    check(workdir != "/cursor/stores" and not workdir.startswith("/cursor/stores/"), "box_workdir on unsupported store")
+    release_dir = box.get("box_release_dir")
+    control_dir = box.get("box_control_dir")
+    lock_path = box.get("box_lock_path")
+    check(release_dir == f"{workdir}/releases/{release_id}", "box_release_dir")
+    check(control_dir == f"{workdir}/control" and lock_path == f"{control_dir}/profile.lock", "control_dir/lock_path")
+    rel_prefix = release_dir + "/"
+    check(box["manifest_box_target_path"].startswith(rel_prefix)
+          and box["prompt_box_target_path"].startswith(rel_prefix)
+          and box["box_roster_path"].startswith(rel_prefix), "release targets outside box_release_dir")
     for name in ("process_x_pages", "check_links", "check_authors", "xwire_bundle", "xwire_run", "legacy_pages"):
         dep = deps.get(name, {})
         root = "scripts" if name == "xwire_bundle" else "box_tools/v2"
         source = "box_tools/process_x_pages.py" if name == "legacy_pages" else f"{root}/{name}.py"
         check(dep.get("required") is True and dep["source_in_repo"] == source
+              and dep["box_target_path"].startswith(rel_prefix)
               and Path(dep["box_target_path"]).name == name + ".py", name)
         if name in ("xwire_bundle", "xwire_run", "legacy_pages"):
             check(Path(dep["box_target_path"]).parent == Path(deps["process_x_pages"]["box_target_path"]).parent,
                   "place helpers next to process_x_pages")
-    return dict(version=2, profile=profile["profile"], workdir=box["box_workdir"], connector=cp["connector"],
-                list_query=si["list_query"], max_items_per_page=limit, hourly=cp["require_hourly_reconciliation"],
-                groups=groups, hotspot_kind=cp.get("hotspot_kind"), hotspot_order=cp.get("hotspot_order"),
-                max_events=5, max_by_ids=7, mode="shadow")
+    proc_parent = Path(deps["process_x_pages"]["box_target_path"]).parent
+    check(proc_parent in (Path(release_dir) / "scripts", Path(release_dir) / "tools"),
+          "process_x_pages must reside in releases/<id>/scripts or releases/<id>/tools")
+    for chk in ("check_links", "check_authors"):
+        check(Path(deps[chk]["box_target_path"]).parent == Path(release_dir) / "tools",
+              "checkers must reside in releases/<id>/tools")
+    return dict(version=2, profile=profile["profile"], environment=environment, release_id=release_id,
+                workdir=workdir, release_dir=release_dir, control_dir=control_dir, lock_path=lock_path,
+                bootstrap_protocol_version=BOOTSTRAP_PROTOCOL_VERSION,
+                connector=cp["connector"], list_query=si["list_query"], max_items_per_page=limit,
+                hourly=cp["require_hourly_reconciliation"], groups=groups,
+                hotspot_kind=cp.get("hotspot_kind"), hotspot_order=cp.get("hotspot_order"),
+                max_events=5, max_by_ids=7, mode=environment)
 
 
 def validate_profile(
@@ -366,10 +394,47 @@ def validate_profile(
         )
     box_groups = _validate_search_groups(box_cfg.get("search_groups", []), "grok_box.search_groups")
     raw_box_workdir = box_cfg.get("box_workdir")
+    is_v2_box = "contract_version" in cp
     box_workdir = _validate_canonical_box_path(
-        raw_box_workdir if raw_box_workdir is not None else f"/home/box/{profile_name}-daily",
+        raw_box_workdir
+        if raw_box_workdir is not None
+        else (f"/home/box/xwire/shadow/{profile_name}" if is_v2_box else f"/home/box/{profile_name}-daily"),
         "grok_box.box_workdir",
     )
+    release_id: str | None = None
+    environment: str | None = None
+    box_release_dir: str | None = None
+    box_control_dir: str | None = None
+    box_lock_path: str | None = None
+    if is_v2_box:
+        if box_workdir == "/cursor/stores" or box_workdir.startswith("/cursor/stores/"):
+            raise ConfigError(
+                f"grok_box.box_workdir cannot reside on fuse.agent-store (/cursor/stores): {box_workdir!r}"
+            )
+        raw_env = box_cfg.get("environment", "shadow")
+        if not isinstance(raw_env, str) or raw_env not in ALLOWED_V2_ENVIRONMENTS:
+            raise ConfigError(
+                f"grok_box.environment must be one of {ALLOWED_V2_ENVIRONMENTS}, got {raw_env!r}"
+            )
+        environment = raw_env
+        raw_rel = box_cfg.get("release_id")
+        if not isinstance(raw_rel, str) or not RELEASE_ID_RE.fullmatch(raw_rel):
+            raise ConfigError(
+                f"grok_box.release_id must match {RELEASE_ID_RE.pattern!r}, got {raw_rel!r}"
+            )
+        release_id = raw_rel
+        box_release_dir = _validate_canonical_box_path(
+            f"{box_workdir}/releases/{release_id}",
+            "grok_box.box_release_dir",
+        )
+        box_control_dir = _validate_canonical_box_path(
+            f"{box_workdir}/control",
+            "grok_box.box_control_dir",
+        )
+        box_lock_path = _validate_canonical_box_path(
+            f"{box_control_dir}/profile.lock",
+            "grok_box.box_lock_path",
+        )
     raw_prompt_fn = box_cfg.get("box_prompt_filename")
     box_prompt_filename = (
         raw_prompt_fn if raw_prompt_fn is not None else f"grok-bot-{profile_name}.md"
@@ -384,17 +449,18 @@ def validate_profile(
         raise ConfigError(
             f"grok_box.box_prompt_filename must be a safe single filename, got {box_prompt_filename!r}"
         )
+    target_anchor = box_release_dir if is_v2_box else box_workdir
     manifest_box_target_path = _validate_canonical_box_path(
-        f"{box_workdir}/manifest-{profile_name}.json",
+        f"{target_anchor}/manifest-{profile_name}.json",
         "grok_box.manifest_box_target_path",
     )
     prompt_box_target_path = _validate_canonical_box_path(
-        f"{box_workdir}/{box_prompt_filename}",
+        f"{target_anchor}/{box_prompt_filename}",
         "grok_box.prompt_box_target_path",
     )
     raw_box_roster = box_cfg.get("box_roster_path")
     box_roster_path = _validate_canonical_box_path(
-        raw_box_roster if raw_box_roster is not None else f"{box_workdir}/rosters/{roster_path.name}",
+        raw_box_roster if raw_box_roster is not None else f"{target_anchor}/rosters/{roster_path.name}",
         "grok_box.box_roster_path",
     )
 
@@ -502,6 +568,9 @@ def validate_profile(
         "grok_box": {
             **box_cfg,
             "box_workdir": box_workdir,
+            **({"environment": environment, "release_id": release_id,
+                "box_release_dir": box_release_dir, "box_control_dir": box_control_dir,
+                "box_lock_path": box_lock_path} if is_v2_box else {}),
             "box_prompt_filename": box_prompt_filename,
             "manifest_box_target_path": manifest_box_target_path,
             "prompt_box_target_path": prompt_box_target_path,

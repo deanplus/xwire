@@ -46,6 +46,7 @@ import xurl_fx
 import xwire_config
 from test_xwire_v2 import V2Safety
 from test_box_v2 import V2Box
+from test_box_v2_batch1 import TestBatch1StorageAndBootstrap
 from test_xwire_coverage import V2Local
 
 _X_SCHEME = "https://" + "x.com"

@@ -88,8 +88,7 @@ def discover(work):
     result = defaultdict(lambda: defaultdict(dict))
     for file in sorted(work.rglob("*")):
         rel = file.relative_to(work)
-        if rel.parts[0] == "retry" or str(rel) in ("baseline.json", "preview.json", "digest.md",
-                                                     "tasks.json", "summary.json"):
+        if rel.parts[0] == "retry" or str(rel) == "tasks.json":
             continue
         require(rel.parts[0] in ("list", "gap", "site", "counts", "by_ids"), "unknown directory")
         if file.is_dir():

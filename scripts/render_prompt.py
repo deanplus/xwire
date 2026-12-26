@@ -151,14 +151,17 @@ def compute_source_fingerprint(
     sanitized_profile_context: dict[str, Any],
     dep_hashes: dict[str, str],
     roster_sha256: str | None = None,
+    bootstrap_sha256: str | None = None,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "template_sha256": sha256_bytes(template_bytes),
         "runbook_sha256": sha256_bytes(runbook_bytes),
         "profile_context": _strip_runtime_abs_paths_for_fingerprint(sanitized_profile_context),
         "runtime_deps_sha256": dep_hashes,
         "roster_sha256": roster_sha256,
     }
+    if bootstrap_sha256 is not None:
+        payload["bootstrap_sha256"] = bootstrap_sha256
     return sha256_bytes(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8"))
 
 
@@ -249,11 +252,19 @@ def render_profile(
     sanitized_ctx = build_render_context(validated_profile)
     contract = xwire_config.box_contract(validated_profile)
     contract_note = "legacy_unknown，缺少 contract_version 和 v2 执行规则，禁止封存。"
+    bootstrap_sha256: str | None = None
     if contract and build_dir == (proj / "build").resolve():
         build_dir = build_dir / "shadow"
     if contract:
+        bootstrap_path = proj / "box_tools" / "v2" / "bootstrap.py"
+        if not bootstrap_path.is_file():
+            raise RenderError(f"Missing required v2 bootstrapper: {bootstrap_path}")
+        bootstrap_sha256 = sha256_file(bootstrap_path)
         sanitized_ctx["collection_contract"] = contract
-        contract_note = f"v2 shadow，策略 SHA-256 {xwire_bundle.digest(contract)}。仅限隔离演练，禁止正式同步。"
+        contract_note = (
+            f"v2 {contract['environment']}（发布号 `{contract['release_id']}`），策略 SHA-256 "
+            f"{xwire_bundle.digest(contract)}，引导器 SHA-256 {bootstrap_sha256}。仅限隔离演练，禁止正式同步。"
+        )
         if contract["hotspot_kind"]:
             contract_note += f" 热点查询 {contract['hotspot_kind']}，排序 {contract['hotspot_order']}。"
 
@@ -313,6 +324,7 @@ def render_profile(
         sanitized_profile_context=sanitized_ctx,
         dep_hashes=dep_hashes,
         roster_sha256=roster_sha256,
+        bootstrap_sha256=bootstrap_sha256,
     )
 
     profile_name = sanitized_ctx["profile"]
@@ -326,18 +338,36 @@ def render_profile(
         box.get("box_workdir") or f"/home/box/{profile_name}-daily",
         "grok_box.box_workdir",
     )
+    box_release_dir = (
+        xwire_config._validate_canonical_box_path(box["box_release_dir"], "grok_box.box_release_dir")
+        if contract
+        else box_workdir
+    )
+    box_control_dir = (
+        xwire_config._validate_canonical_box_path(box["box_control_dir"], "grok_box.box_control_dir")
+        if contract
+        else f"{box_workdir}/control"
+    )
+    box_lock_path = (
+        xwire_config._validate_canonical_box_path(box["box_lock_path"], "grok_box.box_lock_path")
+        if contract
+        else f"{box_control_dir}/profile.lock"
+    )
+    release_id_display = str(contract["release_id"]) if contract else "legacy"
+    environment_display = str(contract["environment"]) if contract else "legacy"
+    bootstrap_sha_display = bootstrap_sha256 or "legacy_unpinned"
     box_prompt_filename = str(box.get("box_prompt_filename") or f"grok-bot-{profile_name}.md")
     prompt_build_filename = f"grok-bot-{profile_name}.md"
     manifest_box_target_path = xwire_config._validate_canonical_box_path(
-        box.get("manifest_box_target_path") or f"{box_workdir}/{manifest_name}",
+        box.get("manifest_box_target_path") or f"{box_release_dir}/{manifest_name}",
         "grok_box.manifest_box_target_path",
     )
     prompt_box_target_path = xwire_config._validate_canonical_box_path(
-        box.get("prompt_box_target_path") or f"{box_workdir}/{box_prompt_filename}",
+        box.get("prompt_box_target_path") or f"{box_release_dir}/{box_prompt_filename}",
         "grok_box.prompt_box_target_path",
     )
     box_roster_path = xwire_config._validate_canonical_box_path(
-        box.get("box_roster_path") or f"{box_workdir}/rosters/{roster_abs.name}",
+        box.get("box_roster_path") or f"{box_release_dir}/rosters/{roster_abs.name}",
         "grok_box.box_roster_path",
     )
     hourly_reconciliation_b3_note = (
@@ -372,6 +402,13 @@ def render_profile(
         .replace("{{list_tag_prefix}}", si["list_tag_prefix"])
         .replace("{{xwire_repo_display}}", xwire_repo_display)
         .replace("{{box_prompt_filename}}", box_prompt_filename)
+        .replace("{{box_workdir}}", box_workdir)
+        .replace("{{box_release_dir}}", box_release_dir)
+        .replace("{{box_control_dir}}", box_control_dir)
+        .replace("{{box_lock_path}}", box_lock_path)
+        .replace("{{release_id}}", release_id_display)
+        .replace("{{environment}}", environment_display)
+        .replace("{{bootstrap_sha256}}", bootstrap_sha_display)
     )
 
     schedule_prompt_rendered = (
@@ -379,6 +416,12 @@ def render_profile(
         .strip()
         .replace("{{grok_pack_dir_display}}", grok_pack_dir_display)
         .replace("{{xwire_repo_display}}", xwire_repo_display)
+        .replace("{{box_workdir}}", box_workdir)
+        .replace("{{box_release_dir}}", box_release_dir)
+        .replace("{{manifest_box_target_path}}", manifest_box_target_path)
+        .replace("{{prompt_box_target_path}}", prompt_box_target_path)
+        .replace("{{release_id}}", release_id_display)
+        .replace("{{bootstrap_sha256}}", bootstrap_sha_display)
     )
 
     replacements = {
@@ -387,6 +430,7 @@ def render_profile(
         "{{source_sha256}}": source_sha256,
         "{{manifest_ref}}": manifest_name,
         "{{manifest_box_target_path}}": manifest_box_target_path,
+        "{{prompt_box_target_path}}": prompt_box_target_path,
         "{{hourly_reconciliation_b3_note}}": hourly_reconciliation_b3_note,
         "{{xwire_repo_display}}": xwire_repo_display,
         "{{grok_pack_dir_display}}": grok_pack_dir_display,
@@ -395,6 +439,12 @@ def render_profile(
         "{{title}}": sanitized_ctx["title"],
         "{{schedule_hint}}": sanitized_ctx["schedule_hint"] or "按定时任务触发",
         "{{box_workdir}}": box_workdir,
+        "{{box_release_dir}}": box_release_dir,
+        "{{box_control_dir}}": box_control_dir,
+        "{{box_lock_path}}": box_lock_path,
+        "{{release_id}}": release_id_display,
+        "{{environment}}": environment_display,
+        "{{bootstrap_sha256}}": bootstrap_sha_display,
         "{{box_prompt_filename}}": box_prompt_filename,
         "{{schedule_prompt}}": schedule_prompt_rendered,
         "{{audience}}": str(ed.get("audience") or "").strip(),
@@ -484,8 +534,18 @@ def render_profile(
     if contract:
         if include_timestamp:
             raise RenderError("v2 requires deterministic rendering")
-        manifest_doc.update(schema_version=2, collection_contract=contract,
-                            contract_sha256=xwire_bundle.digest(contract))
+        manifest_doc.update(
+            schema_version=2,
+            environment=contract["environment"],
+            release_id=contract["release_id"],
+            collection_contract=contract,
+            contract_sha256=xwire_bundle.digest(contract),
+            bootstrap={
+                "source_in_repo": "box_tools/v2/bootstrap.py",
+                "protocol_version": xwire_config.BOOTSTRAP_PROTOCOL_VERSION,
+                "sha256": bootstrap_sha256,
+            },
+        )
     if include_timestamp:
         manifest_doc["rendered_at_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -505,6 +565,122 @@ def render_profile(
         "delta_vs_baseline_pct": delta_pct,
         "manifest": manifest_doc,
     }
+
+
+def publish_release(
+    validated_profile: dict[str, Any],
+    *,
+    release_out_dir: Path,
+    project_root: Path | None = None,
+) -> dict[str, Any]:
+    """Double-render, preflight-verify, freeze release files, and atomically publish release index."""
+    proj = (project_root or xwire_config.PROJECT_ROOT).resolve()
+    contract = xwire_config.box_contract(validated_profile)
+    if not contract:
+        raise RenderError("publish_release requires a v2 Box profile with contract_version=2")
+    profile_name = validated_profile["profile"]
+    release_id = contract["release_id"]
+    release_dir_str = contract["release_dir"]
+    release_dir_p = Path(release_dir_str)
+    bootstrap_src = proj / "box_tools" / "v2" / "bootstrap.py"
+    if not bootstrap_src.is_file():
+        raise RenderError(f"Missing bootstrapper: {bootstrap_src}")
+    bootstrap_bytes = bootstrap_src.read_bytes()
+    bootstrap_sha = sha256_bytes(bootstrap_bytes)
+
+    with tempfile.TemporaryDirectory() as s1, tempfile.TemporaryDirectory() as s2:
+        r1 = render_profile(validated_profile, project_root=proj, out_dir=Path(s1))
+        r2 = render_profile(validated_profile, project_root=proj, out_dir=Path(s2))
+        prompt_bytes = Path(r1["prompt_path"]).read_bytes()
+        manifest_bytes = Path(r1["manifest_path"]).read_bytes()
+        if prompt_bytes != Path(r2["prompt_path"]).read_bytes():
+            raise RenderError("Non-deterministic prompt render detected during publish_release")
+        if manifest_bytes != Path(r2["manifest_path"]).read_bytes():
+            raise RenderError("Non-deterministic manifest render detected during publish_release")
+        manifest_doc = r1["manifest"]
+
+        # Map every Box target path to its authoritative source bytes
+        target_bytes: dict[str, bytes] = {
+            manifest_doc["manifest_box_target_path"]: manifest_bytes,
+            manifest_doc["prompt"]["box_target_path"]: prompt_bytes,
+            manifest_doc["roster"]["box_target_path"]: Path(validated_profile["paths"]["roster_path"]).read_bytes(),
+        }
+        dep_sources = {
+            d["name"]: Path(d["resolved_source_path"])
+            for d in validated_profile["grok_box"]["runtime_deps"]
+        }
+        for dep in manifest_doc["runtime_deps"]:
+            target_bytes[dep["box_target_path"]] = dep_sources[dep["name"]].read_bytes()
+
+        pf = verify_box_preflight(
+            manifest_doc,
+            lambda p: target_bytes.get(p),
+            repo_root=proj,
+            expected_profile=validated_profile,
+        )
+        if not pf["ok"]:
+            raise RenderError(f"Preflight failed during publish_release: {pf['blocking_errors']}")
+
+        out_root = release_out_dir.resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        stage_dir = out_root / "releases" / release_id
+        if stage_dir.exists():
+            # Verify existing frozen release matches byte-for-byte; never silently overwrite drifted release
+            for target_path, raw in target_bytes.items():
+                rel = Path(target_path).relative_to(release_dir_p)
+                existing_file = stage_dir / rel
+                if not existing_file.is_file() or existing_file.read_bytes() != raw:
+                    raise RenderError(
+                        f"Frozen release {release_id} already exists with different content at {rel}"
+                    )
+        else:
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            for target_path, raw in sorted(target_bytes.items()):
+                rel = Path(target_path).relative_to(release_dir_p)
+                dst = stage_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(dst, raw.decode("utf-8"))
+
+        bootstrap_out = out_root / "bootstrap.py"
+        atomic_write_text(bootstrap_out, bootstrap_bytes.decode("utf-8"))
+
+        files_map: dict[str, dict[str, str]] = {}
+        for target_path, raw in sorted(target_bytes.items()):
+            rel = str(Path(target_path).relative_to(release_dir_p))
+            files_map[rel] = {
+                "sha256": sha256_bytes(raw),
+                "box_target_path": target_path,
+            }
+        index_doc = {
+            "schema_version": 1,
+            "bootstrap_protocol_version": xwire_config.BOOTSTRAP_PROTOCOL_VERSION,
+            "bootstrap_sha256": bootstrap_sha,
+            "profile": profile_name,
+            "environment": contract["environment"],
+            "authorized_state": "shadow_only",
+            "release_id": release_id,
+            "box_workdir": contract["workdir"],
+            "release_dir": release_dir_str,
+            "manifest_relpath": f"manifest-{profile_name}.json",
+            "manifest_sha256": sha256_bytes(manifest_bytes),
+            "contract_sha256": manifest_doc["contract_sha256"],
+            "prompt_sha256": manifest_doc["prompt"]["sha256"],
+            "roster_sha256": manifest_doc["roster"]["sha256"],
+            "files": files_map,
+        }
+        index_path = out_root / f"release-index-{profile_name}.json"
+        atomic_write_text(index_path, json.dumps(index_doc, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
+        return {
+            "profile": profile_name,
+            "release_id": release_id,
+            "index_path": str(index_path),
+            "release_stage_dir": str(stage_dir),
+            "bootstrap_path": str(bootstrap_out),
+            "bootstrap_sha256": bootstrap_sha,
+            "manifest_sha256": index_doc["manifest_sha256"],
+            "contract_sha256": index_doc["contract_sha256"],
+            "index": index_doc,
+        }
 
 
 def _is_valid_sha256(val: Any) -> bool:
@@ -1094,10 +1270,13 @@ def _build_box_root_resolver(
     box_root: Path,
     box_workdir: str,
     escape_errors: list[str],
+    *,
+    box_release_dir: str | None = None,
 ):
     """Build a box_file_resolver strictly confined inside --box-root (rejects symlinks/escape)."""
     root_resolved = box_root.resolve()
     norm_workdir = box_workdir.rstrip("/")
+    norm_release_dir = box_release_dir.rstrip("/") if box_release_dir else None
 
     def _resolve(box_target_path: str) -> bytes | None:
         try:
@@ -1109,6 +1288,9 @@ def _build_box_root_resolver(
         if norm.startswith(norm_workdir + "/"):
             rel_work = norm[len(norm_workdir) + 1 :]
             candidates.append(tuple(rel_work.split("/")))
+        if norm_release_dir and norm.startswith(norm_release_dir + "/"):
+            rel_release = norm[len(norm_release_dir) + 1 :]
+            candidates.append(tuple(rel_release.split("/")))
         for parts in candidates:
             resolved_p, err = _safe_resolve_under_box_root(root_resolved, parts)
             if err is not None:
@@ -1131,6 +1313,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--profile-file", help="Explicit path to a profile YAML file")
     parser.add_argument("--all", action="store_true", help="Render all local profiles/*.yaml (excluding example.yaml)")
     parser.add_argument("--out-dir", help="Output directory (default: PROJECT_ROOT/build)")
+    parser.add_argument(
+        "--publish-release-dir",
+        help="Double-render, preflight, freeze release files, and atomically write release-index-<profile>.json here",
+    )
     parser.add_argument("--data-root", help="Override DATA_ROOT")
     parser.add_argument("--wiki-root", help="Override WIKI_ROOT")
     parser.add_argument("--include-timestamp", action="store_true", help="Include UTC timestamp in header (non-deterministic)")
@@ -1212,7 +1398,12 @@ def main(argv: list[str] | None = None) -> None:
                 if exp_prof is not None
                 else f"/home/box/{manifest_doc.get('profile', 'unknown')}-daily"
             )
-            resolver = _build_box_root_resolver(box_root_p, str(box_wd), escape_errors)
+            box_rd = (
+                (exp_prof.get("grok_box") or {}).get("box_release_dir")
+                if exp_prof is not None
+                else None
+            )
+            resolver = _build_box_root_resolver(box_root_p, str(box_wd), escape_errors, box_release_dir=box_rd)
             mode_label = "box_root"
         else:
             # Verify against trusted canonical local build/ & repo paths from authoritative profile
@@ -1326,6 +1517,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("Provide --profile <name>, --profile-file <path>, or --all")
 
     out_dir = Path(args.out_dir) if args.out_dir else None
+    publish_dir = Path(args.publish_release_dir) if args.publish_release_dir else None
     results = []
     for pname, pfile in targets:
         try:
@@ -1335,6 +1527,10 @@ def main(argv: list[str] | None = None) -> None:
                 data_root_arg=args.data_root,
                 wiki_root_arg=args.wiki_root,
             )
+            if publish_dir is not None:
+                pub = publish_release(validated, release_out_dir=publish_dir)
+                results.append({k: v for k, v in pub.items() if k != "index"})
+                continue
             res = render_profile(
                 validated,
                 out_dir=out_dir,

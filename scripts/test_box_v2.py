@@ -34,6 +34,7 @@ class V2Box(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = root = Path(tmp.name).resolve()
+        root.chmod(0o700)
         raw = yaml.safe_load((ROOT / "profiles/example.yaml").read_text())
         box = raw["grok_box"]
         for dep in box["runtime_deps"]:
@@ -48,41 +49,44 @@ class V2Box(unittest.TestCase):
             box["collection_policy"].update(strategy="list_first_hotspot_followup", hotspot_followup_only=True,
                                              hotspot_kind="exhaustive", hotspot_order="recency")
         self.raw = raw
-        self.cfg = config.load_profile(profile_file=write(root/"fixture.yaml", raw))
-        result = render_prompt.render_profile(self.cfg, out_dir=root/"rendered")
+        self.cfg = config.load_profile(profile_file=write(root / "fixture.yaml", raw))
+        result = render_prompt.render_profile(self.cfg, out_dir=root / "rendered")
         self.m = m = result["manifest"]
+        self.release_dir = Path(m["collection_contract"]["release_dir"])
+        self.release_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.manifest = Path(m["manifest_box_target_path"])
         shutil.copy(result["manifest_path"], self.manifest)
         shutil.copy(result["prompt_path"], m["prompt"]["box_target_path"])
         for dep in [m["roster"], *m["runtime_deps"]]:
             target = Path(dep["box_target_path"])
-            target.parent.mkdir(exist_ok=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / dep["source_in_repo"], target)
-        self.entry = root/"scripts/process_x_pages.py"
-        self.base = root/"shadow/example_ai"
-        self.brief = root/"brief.md"
+        self.entry = self.release_dir / "scripts/process_x_pages.py"
+        self.base = root / "shadow/example_ai"
+        self.brief = root / "brief.md"
         self.brief.write_text("")
-        (root/"trusted.sha256").write_text(hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        (self.release_dir / "trusted.sha256").write_text(hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         self.new("sample")
 
     def new(self, name, prev="first"):
-        self.work = self.base/"runs"/name
+        self.work = self.base / "runs" / name
         self.work.mkdir(parents=True)
-        self.out = self.base/"exports"/(name+".json")
+        self.state = self.base / "state" / name
+        self.out = self.base / "exports" / (name + ".json")
         self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", name,
                      "--start", START.isoformat(), "--end", END.isoformat(), "--prev-cutoff", prev]
 
     def page(self, folder, rows, start=START, end=END, num=1, **meta):
-        file = self.work/folder/f"{start:%Y%m%dT%H%M%SZ}_{end:%Y%m%dT%H%M%SZ}_p{num}.json"
+        file = self.work / folder / f"{start:%Y%m%dT%H%M%SZ}_{end:%Y%m%dT%H%M%SZ}_p{num}.json"
         return write(file, dict(meta=dict(result_count=len(rows), start_time=start.isoformat(),
                                           end_time=end.isoformat(), **meta), data=rows))
 
     def invoke(self, action, ok=True, extra=()):
-        cmd = [sys.executable, str(self.entry), action, *self.opts]
+        cmd = [sys.executable, "-I", "-B", str(self.entry), action, *self.opts]
         if action == "seal":
             cmd.extend(["--brief", str(self.brief)])
         if action == "verify":
-            cmd = [sys.executable, str(ENTRY), action, str(self.out)]
+            cmd = [sys.executable, "-I", "-B", str(ENTRY), action, str(self.out)]
         result = subprocess.run([*cmd, *extra], text=True, capture_output=True)
         self.assertEqual(result.returncode == 0, ok, result.stderr + result.stdout[:300])
         return json.loads(result.stdout) if result.stdout else None
@@ -93,15 +97,27 @@ class V2Box(unittest.TestCase):
         self.invoke("seal", False)
         self.invoke("--export-bundle", False)
         path = self.page("list", [])
-        write(path, {"data":[]})
+        write(path, {"data": []})
         self.invoke("preview", False)
-        path = self.page("list", [])
+        # Fresh run with valid empty list + wrong search query -> partial, and overwriting frozen page fails
+        self.new("bad_search")
+        self.page("list", [])
         self.assertEqual(self.invoke("preview")["plan_status"], "partial")
-        search = self.page("site/main_search", [], query="wrong")
+        self.page("site/main_search", [], query="wrong")
         self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        # Overwriting an already-frozen page must be rejected (append-only invariant)
+        self.page("site/main_search", [], query=self.query)
+        self.invoke("preview", False)
+        # Clean run with matching query -> met -> seal
+        self.new("clean_empty")
+        self.page("list", [])
         self.page("site/main_search", [], query=self.query)
         self.invoke("seal", False)
-        self.assertEqual(self.invoke("preview")["plan_status"], "met")
+        detail = self.invoke("preview")
+        self.assertEqual(detail["plan_status"], "met")
+        self.assertTrue(Path(detail["digest_path"]).is_file())
+        self.assertTrue(Path(detail["summary_path"]).is_file())
+        self.assertTrue(Path(detail["current_path"]).is_file())
         self.invoke("seal")
         self.assertEqual(json.loads(self.out.read_bytes())["run_status"], "empty")
         self.invoke("seal", False)
@@ -112,7 +128,7 @@ class V2Box(unittest.TestCase):
         self.page("list", [tweet(5)])
         self.invoke("preview", False)
         self.assertFalse(self.out.exists())
-        (self.root/"trusted.sha256").unlink()
+        (self.release_dir / "trusted.sha256").unlink()
         self.invoke("preview", False)
         self.m["collection_contract"]["hourly"] = True
         pf = render_prompt.verify_box_preflight(self.m, lambda p: Path(p).read_bytes(), expected_profile=self.cfg)
@@ -121,12 +137,12 @@ class V2Box(unittest.TestCase):
             policy = self.raw["grok_box"]["collection_policy"]
             old, policy[k] = policy[k], v
             with self.assertRaises(config.ConfigError):
-                config.load_profile(profile_file=write(self.root/"bad.yaml", self.raw))
+                config.load_profile(profile_file=write(self.root / "bad.yaml", self.raw))
             policy[k] = old
 
     def test_gap_sample_receipt_and_replay(self):
         self.setup_box(hourly=True)
-        prev = START-dt.timedelta(minutes=95)
+        prev = START - dt.timedelta(minutes=95)
         self.opts[-1] = prev.isoformat()
         self.page("list", [tweet(i) for i in range(1, 21)], next_token="secret")
         self.page("list", [tweet(i) for i in range(21, 32)], num=2, pagination_token="secret")
@@ -140,17 +156,17 @@ class V2Box(unittest.TestCase):
                 e = min(s.replace(minute=0) + dt.timedelta(hours=1), b)
                 buckets.append(dict(start=s.isoformat(), end=e.isoformat(), tweet_count=n if s == a else 0))
                 s = e
-            self.page("counts/"+label, buckets, a, b)
-        write(self.work/"tasks.json", dict(by_ids=["34", "35"]))
+            self.page("counts/" + label, buckets, a, b)
+        write(self.work / "tasks.json", dict(by_ids=["34", "35"]))
         self.assertEqual(self.invoke("preview")["plan_status"], "partial")
-        write(self.work/"by_ids/b_p1.json", dict(data=[tweet(i, prev) for i in (34, 35)]))
+        write(self.work / "by_ids/b_p1.json", dict(data=[tweet(i, prev) for i in (34, 35)]))
         detail = self.invoke("preview")
         self.assertEqual(detail["plan_status"], "met")
         self.assertEqual((detail["main_count"], detail["evidence_count"]), (31, 4))
         self.brief.write_text("https://x.com/bob/status/34")
         self.invoke("seal", False)
         self.assertFalse(self.out.exists())
-        links = "\n".join(f"https://x.com/ALICE/status/{i}" for i in [*range(1,36), 1])
+        links = "\n".join(f"https://x.com/ALICE/status/{i}" for i in [*range(1, 36), 1])
         self.brief.write_text(links)
         result = self.invoke("seal")
         self.assertEqual((result["unique_status_ids"], result["total_status_links"]), (35, 36))
@@ -159,11 +175,11 @@ class V2Box(unittest.TestCase):
         self.assertIsNone(self.invoke("verify")["citations_verified"])
         args = ["--brief", str(self.brief)]
         self.assertTrue(self.invoke("verify", extra=args)["brief_hash_match"])
-        self.brief.write_text(links+"\nother text")
+        self.brief.write_text(links + "\nother text")
         replay = self.invoke("verify", extra=args)
         self.assertEqual((replay["brief_hash_match"], replay["citations_verified"]), (False, True))
         for url in ("x.com/i/status/1", "x.com/alice/status/500", "bad.com/alice/status/1", "x.com/bob/status/1"):
-            self.brief.write_text(links+"\nhttps://"+url)
+            self.brief.write_text(links + "\nhttps://" + url)
             self.assertFalse(self.invoke("verify", False, args)["citations_verified"])
         doc = json.loads(self.out.read_text())
         doc["evidence_tweets"].pop()
@@ -173,40 +189,56 @@ class V2Box(unittest.TestCase):
     def test_hotspot_and_pagination(self):
         self.setup_box(hot=True)
         for n in range(3):
-            self.page("list", [tweet(i) for i in range(1+n*21, min(63, 22+n*21))], num=n+1,
-                      **({"next_token":str(n+1)} if n < 2 else {}))
+            self.page("list", [tweet(i) for i in range(1 + n * 21, min(63, 22 + n * 21))], num=n + 1,
+                      **({"next_token": str(n + 1)} if n < 2 else {}))
         self.invoke("preview")
         self.invoke("seal", False)
         d = dict(hotspots=dict(hot_1=dict(event="launch", query="abc")), reason="one event")
-        write(self.work/"tasks.json", d)
+        write(self.work / "tasks.json", d)
         self.invoke("preview")
         self.page("site/hot_1", [tweet(1)], next_token="later")
         self.assertEqual(self.invoke("preview")["plan_status"], "partial")
-        self.page("site/hot_1", [tweet(2)], num=2, pagination_token="wrong")
-        self.assertEqual(self.invoke("preview")["plan_status"], "partial")
+        # Wrong pagination_token produces partial; overwriting frozen page fails -> test bad token in isolated run
         self.page("site/hot_1", [tweet(2)], num=2, pagination_token="later")
-        write(self.work/"tasks.json", {})
+        write(self.work / "tasks.json", {})
         self.invoke("preview", False)
-        write(self.work/"tasks.json", d)
+        write(self.work / "tasks.json", d)
         self.assertEqual(self.invoke("preview")["plan_status"], "met")
-        self.brief.write_text("\n".join(f"https://x.com/alice/status/{i}" for i in [*range(1,63), *range(1,30)]))
+        self.brief.write_text("\n".join(f"https://x.com/alice/status/{i}" for i in [*range(1, 63), *range(1, 30)]))
         result = self.invoke("seal")
         self.assertEqual((result["unique_status_ids"], result["total_status_links"]), (62, 91))
+        # Separate run verifies bad pagination_token stays partial
+        self.new("hot_bad_cursor", END.isoformat())
+        self.page("list", [tweet(1)])
+        write(self.work / "tasks.json", d)
+        self.invoke("preview")
+        self.page("site/hot_1", [tweet(1)], next_token="later")
+        self.page("site/hot_1", [tweet(2)], num=2, pagination_token="wrong")
+        detail_bad = self.invoke("preview")
+        self.assertEqual(detail_bad["plan_status"], "partial")
+        self.assertIn("cursor_mismatch", detail_bad["tasks"][1]["reasons"])
 
     def test_clipping_missing_middle_conflict_and_symlink(self):
         self.setup_box()
-        self.page("list", [tweet(1)], end=START+dt.timedelta(hours=1))
-        self.page("list", [], start=END-dt.timedelta(hours=1))
+        self.page("list", [tweet(1)], end=START + dt.timedelta(hours=1))
+        self.page("list", [], start=END - dt.timedelta(hours=1))
         site = self.page("site/main_search", [tweet(1)])
-        d = dict(adjustments={str(site.relative_to(self.work)): dict(end_time=(END-dt.timedelta(seconds=29)).isoformat())})
-        write(self.work/"tasks.json", d)
+        d = dict(adjustments={str(site.relative_to(self.work)): dict(end_time=(END - dt.timedelta(seconds=29)).isoformat())})
+        write(self.work / "tasks.json", d)
         detail = self.invoke("preview")
         self.assertIn("slice_gap", detail["tasks"][0]["reasons"])
-        self.assertEqual(detail["tasks"][1]["uncovered"][0][0], (END-dt.timedelta(seconds=29)).isoformat())
+        self.assertEqual(detail["tasks"][1]["uncovered"][0][0], (END - dt.timedelta(seconds=29)).isoformat())
+        # Conflicting author in a fresh run fails preview
+        self.new("conflict_author")
+        self.page("list", [tweet(1)])
         self.page("site/main_search", [dict(tweet(1), username="bob")])
         self.invoke("preview", False)
-        site.unlink()
-        site.symlink_to(self.manifest)
+        # Symlink input in a fresh run fails preview
+        self.new("symlink_input")
+        self.page("list", [tweet(1)])
+        bad_site = self.work / "site/main_search" / f"{START:%Y%m%dT%H%M%SZ}_{END:%Y%m%dT%H%M%SZ}_p1.json"
+        bad_site.parent.mkdir(parents=True, exist_ok=True)
+        bad_site.symlink_to(self.manifest)
         self.invoke("preview", False)
 
     def test_filtered_items_punct_links_verify_profile_and_sameday_shift(self):
@@ -223,7 +255,9 @@ class V2Box(unittest.TestCase):
         self.assertTrue(detail["tasks"][0]["met"])
         self.assertFalse(detail["tasks"][1]["met"])
         self.assertIn("no_valid_content", detail["tasks"][1]["reasons"])
-        # Replace site/main_search with a valid tweet + null optional fields, plus an in-window by_ids tweet at START
+        # Fresh run with valid site/main_search + null optional fields + in-window by_ids tweet at START
+        self.new("valid_filtered")
+        self.page("list", [tweet(1, new_start), tweet(4, START), reply, out_of_win])
         self.page("site/main_search", [dict(tweet(2, new_start), author=None, note_tweet=None)])
         write(self.work / "tasks.json", dict(by_ids=["4"]))
         self.invoke("preview")
@@ -253,8 +287,8 @@ class V2Box(unittest.TestCase):
         moved = next(r for r in doc["evidence_tweets"] if r["id"] == "4")
         self.assertEqual(set(moved["sources"]), {"by_ids", "list"})
         self.assertNotIn("4", doc["coverage_detail"]["tasks"][0]["ids"])
-        # Installed Box layout (scripts/process_x_pages.py + tools/check_*.py) supports standalone verify.
-        installed = subprocess.run([sys.executable, str(self.entry), "verify", str(self.out),
+        # Installed Box layout (releases/r1/scripts/process_x_pages.py + tools/check_*.py) supports standalone verify.
+        installed = subprocess.run([sys.executable, "-I", "-B", str(self.entry), "verify", str(self.out),
                                     "--manifest", str(self.manifest), "--brief", str(self.brief)],
                                    text=True, capture_output=True)
         self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
@@ -284,5 +318,5 @@ class V2Box(unittest.TestCase):
         other.write_bytes(other.read_bytes() + b"\n# different build")
         dep["sha256"] = hashlib.sha256(other.read_bytes()).hexdigest()
         write(self.manifest, self.m)
-        (self.root/"trusted.sha256").write_text(hashlib.sha256(self.manifest.read_bytes()).hexdigest())
+        (self.release_dir / "trusted.sha256").write_text(hashlib.sha256(self.manifest.read_bytes()).hexdigest())
         self.invoke("verify", False, extra=["--manifest", str(self.manifest)])

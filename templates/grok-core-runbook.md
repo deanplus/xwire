@@ -19,16 +19,16 @@
 
 ## B3. 启动自动同步、本地后处理与依赖脚本预检
 
-- **启动自动检查更新（Mac 源头单向拉取）**：仅已获准启用的版本每次启动先尝试用 `CopyToBox` 读取 Mac 侧 `{{xwire_repo_display}}/build/manifest-{{profile}}.json`，与 Box 端现存 `{{manifest_box_target_path}}` 对比版本、collection_contract、contract_sha256、完整路径、`prompt.sha256`、`roster.sha256` 及 `runtime_deps[*].sha256`，并核查 Box 端 `{{roster_box_target_path}}` 与全部 `runtime_deps[*].box_target_path` 是否均存在：
-  - **哈希完全一致且目标文件齐备**：仍须回读校验 Box 端 `prompt.box_target_path`、`roster.box_target_path`（`{{roster_box_target_path}}`）及依赖脚本的实际文件 SHA-256 与清单一致（防止仅 manifest 相同而本体被改动或缺失），核验通过后再沿用现存文件继续执行；若本体哈希不符，按 B6 保留差异快照并告警停机；
-  - **检测到源头更新或 Box 端缺少 `roster.box_target_path` / 依赖文件**：核验新清单含有效 SHA-256 且 Box 端现存文件相对旧清单无未知本地漂移（若有未知漂移先按 B6 保留差异快照并告警停机，绝不静默覆盖），随后**先 `mkdir -p` 创建 `{{roster_box_target_path}}` 及各 `runtime_deps[*].box_target_path` 所需父目录**，再用 `CopyToBox` 从 `{{xwire_repo_display}}/` 单向拉取发生变化或缺失的 `build/{{prompt_build_filename}}`（至 `{{prompt_box_target_path}}`）、`build/manifest-{{profile}}.json`（至 `{{manifest_box_target_path}}`）、`{{roster_file}}`（至 `{{roster_box_target_path}}`）与 `runtime_deps[*].source_in_repo` 到各自 `box_target_path`，拉取后逐项核验 SHA-256 与新清单一致，并立即按新版单文件执行本期任务；
-  - **Mac 离线 / 读取失败 / 超时**：仅在本地 trusted.sha256 与现有清单实收哈希一致、且所有文件与清单匹配时沿用 Box 端上次已验证通过的整套副本继续执行，并在文末自检注明「Mac 离线或不可达，未检查规则更新」。
-- **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，对照 Box 端当前生效的 `{{manifest_box_target_path}}` 核验 `prompt.box_target_path`、`roster.box_target_path`（`{{roster_box_target_path}}`）及全部 `runtime_deps` 脚本文件存在且 SHA-256 匹配：
-  - 标记 `required: true` 的脚本若缺失或哈希不匹配，**立即失败阻断**，绝不误报通过；
-  - v2 为隔离影子模式，禁止拉取生产版混用。必须先在隔离根用经 Mac 预检的同一整套文件逐项对比，确认提示词策略摘要与清单一致，再把清单原字节 SHA-256 写入工作目录 trusted.sha256。缺旧基线或有未知漂移时停止，绝不能从待验文件自行建立信任。
-- **固定运行 `process_x_pages.py`** {{hourly_reconciliation_b3_note}}。工作目录下 `shadow/{{profile}}/runs/<run_id>/` 每次新建。用 UTC 起止秒命名 `20261225T000000Z_20261226T000000Z_p1.json`，分别存于 list、gap、site/组ID、counts/list、counts/gap。切片连续不重叠，补漏跨日拆开，重试废页放 retry。by_ids 下用 batch1_p1.json 等。
-- 先存列表及小时页。运行 `process_x_pages.py preview --manifest {{manifest_box_target_path}} --profile {{profile}} --run-id ID --start S --end T --prev-cutoff P`。时间带时区。首次确知无历史用 first，无法确认用 unknown。预览只读 digest.md 与 summary.json。更换主列表页、窗口或策略须新开运行。无原运行及同窗证据禁止复用。
-- 将动态选择写入该目录 tasks.json，预览登记后只可追加。例 `{"selected":[],"omitted":{},"extra":[],"by_ids":[],"adjustments":{}}`。主窗列表分页与必需对账满足则跳过 list_gap，否则逐子组列入 selected 或在 omitted 填原因。extra 填允许追加的组名，目录用组名后加 _extra。热点策略另加 `"hotspots":{"hot_1":{"event":"事件名","query":"查询式"}}`，每式独立目录，通常 3–5 件，0–2 件须在 reason 说明。先登记再执行。by_ids 使用字符串 ID。工具消息明示的时间偏移或截断在 adjustments 以相对页路径为键填 start_time、end_time 或 truncated，禁止改原页。每次新增后再 preview。
+- **启动自动检查更新（Mac 源头单向拉取与可信引导）**：仅已获准启用的版本每次启动先在受信解释器隔离模式下用纯标准库核对独立引导器 `bootstrap.py` 原字节 SHA-256（固定 pin `{{bootstrap_sha256}}`），再以 `python3 -I -B` 启动引导器；先探测 `{{box_workdir}}`（0700 私有 ext4 根、属主、空间、0400 权限、刷盘与同目录替换能力）并持稳定锁 `{{box_lock_path}}`（遇忙或错误即停，严禁删锁或换锁重试）。通过 `/workspace` 中转从 Mac 侧 `{{xwire_repo_display}}/build/manifest-{{profile}}.json` 及发布索引按“先读索引→取完整发布集→重读索引”核验版本、collection_contract、contract_sha256、完整路径、`prompt.sha256`、`roster.sha256` 及 `runtime_deps[*].sha256`（索引漂移立即停止）：
+  - **哈希完全一致且目标文件齐备**：仍须通过无软链、无 `.pyc`/`__pycache__`、无多余文件的严格扫描回读校验 Box 端 `prompt.box_target_path`、`roster.box_target_path`（`{{roster_box_target_path}}`）及依赖脚本的实际文件 SHA-256 与清单一致，核验通过后再从已验源码字节显式加载运行；若本体哈希不符，按 B6 保留差异快照并告警停机；
+  - **检测到源头更新或新发布号 `{{release_id}}`**：核验新索引与清单含有效 SHA-256，绝不用新下载文件覆盖未知本地漂移；仅向全新的 `{{box_release_dir}}` 私有目录安装经核验的 `build/{{prompt_build_filename}}`（至 `{{prompt_box_target_path}}`）、`build/manifest-{{profile}}.json`（至 `{{manifest_box_target_path}}`）、`{{roster_file}}`（至 `{{roster_box_target_path}}`）与 `runtime_deps[*].source_in_repo` 到各自 `box_target_path`，落 0400 `trusted.sha256` 并原子更新 `{{box_control_dir}}/trusted.json` 后执行；
+  - **Mac 离线 / 读取失败 / 超时**：空白 Box 无可信来源立即停机；非空 Box 仅在 `{{box_control_dir}}/trusted.json`、`trusted.sha256` 与既有发布集全部文件 100% 匹配时沿用已验整套副本生成离线候选，并在文末自检注明「Mac 离线或不可达，未检查规则更新」。
+- **运行前依赖预检（Pre-Flight Check）**：在执行采集与交付前，入口脚本不在 preflight 前导入任何同目录业务模块，对照 `{{manifest_box_target_path}}` 核验 `prompt.box_target_path`、`roster.box_target_path`（`{{roster_box_target_path}}`）及全部 `runtime_deps` 存在且 SHA-256 匹配，再从已验源码字节编译加载：
+  - 标记 `required: true` 的脚本若缺失、哈希不符、出现 `.pyc`/软链或多余模块，**立即失败阻断**，绝不误报通过；
+  - v2 为隔离影子模式（`{{environment}}`），禁止拉取生产版混用。缺旧基线或有未知漂移时停止，绝不能从待验文件自行建立信任。
+- **固定运行 `process_x_pages.py`** {{hourly_reconciliation_b3_note}}。所有命令持稳定锁 `{{box_lock_path}}`。使用 `init-run` 排他创建 `shadow/{{profile}}/runs/<run_id>/` 与 `shadow/{{profile}}/state/<run_id>/`（高熵新 ID）。`runs/<run_id>/` 仅存放 B3 原始页与 `tasks.json`，通过 `stage-page` 同目录暂写、校验并排他安装，只追加、禁止覆盖已冻结页，禁止在 `runs/<run_id>/` 混入控制或派生文件。用 UTC 起止秒命名 `20261225T000000Z_20261226T000000Z_p1.json`，分别存于 list、gap、site/组ID、counts/list、counts/gap；重试废页放 retry；by_ids 下用 batch1_p1.json 等。
+- 先存列表及小时页。以 `python3 -I -B` 运行 `process_x_pages.py preview --manifest {{manifest_box_target_path}} --profile {{profile}} --run-id ID --start S --end T --prev-cutoff P`。时间带时区。首次确知无历史用 first，无法确认用 unknown。派生与控制件统一写入 `shadow/{{profile}}/state/<run_id>/`（首代 `baseline.json` 先设 0400、核权限与摘要、刷盘并排他安装；新一代 `gen_NNNN/{summary.json,digest.md,snapshot.json}` 全部就绪后最后原子替换 `current.json` 并同步父目录）。写日报与读摘要**只从本次 `preview` 成功返回的 `digest_path` 与 `summary_path`（即已提交 `current.json` 指向代）读取**。首代中断、孤立基线、`current.json` 损坏或冻结页被改时保留现场并换新 `run_id`；后续代失败仅在上一代 `current.json`、0400 基线与全部已登记输入完整可核时忽略未发布派生件继续。更换主列表页、窗口或策略须新开运行。无原运行及同窗证据禁止复用。
+- 将动态选择写入 `runs/<run_id>/tasks.json`，预览登记后只可追加。例 `{"selected":[],"omitted":{},"extra":[],"by_ids":[],"adjustments":{}}`。主窗列表分页与必需对账满足则跳过 list_gap，否则逐子组列入 selected 或在 omitted 填原因。extra 填允许追加的组名，目录用组名后加 _extra。热点策略另加 `"hotspots":{"hot_1":{"event":"事件名","query":"查询式"}}`，每式独立目录，通常 3–5 件，0–2 件须在 reason 说明。先登记再执行，禁止事后补登记。by_ids 使用字符串 ID。工具消息明示的时间偏移或截断在 adjustments 以相对页路径为键填 start_time、end_time 或 truncated，禁止改原页。每次新增后再 preview。
 - 分栏写明列表、搜索抽样、热点、补漏、对账、未结历史、窗外补读。met 只指计划满足，无回显时按声明归组，范围未知照报，禁止称已证实穷尽。任何 failed 不成稿，主列表未成功不推进有效截止。历史诊断参数 --export-bundle 不得用于 v2。
 
 ## B4. 证据溯源、去重与口径
@@ -40,7 +40,7 @@
 
 ## B5. 交付检查、防覆盖归档与推文包导出
 
-1. **稿后一次封存**。使用 preview 的同一组参数将动作改为 seal，加 `--brief 最终稿.md`。脚本只从本次推文及独立窗外证据运行 check_links.py 和 check_authors.py。未通过先补证重新预览或修稿。严禁借用历史素材核验。核对字数、去重和主消息，聊天稿未单验须披露。只从本次成功输出取包与整文件哈希，失败不得沿用上次输出。
+1. **稿后一次封存**。使用 preview 的同一组参数将动作改为 seal，加 `--brief 最终稿.md`。脚本重验 `state/<run_id>/current.json`、0400 `baseline.json`、合约与同一批输入原字节，并只从本次推文及独立窗外证据运行 check_links.py 和 check_authors.py。未通过先补证重新预览或修稿。严禁借用历史素材核验。核对字数、去重和主消息，聊天稿未单验须披露。只从本次成功输出取包与整文件哈希，失败不得沿用上次输出。
 2. **正式交付仅在实站验收及另行启用后执行**。影子模式到此停止。启用前必须分别实测原页、小时页、工具边界、包大小余量、单次复制、明确不存在与读取失败、回读和两条链同日演练。任一未证实均保持旧生产版本。
 3. **同日防覆盖**。Box 同 profile 从封存至同步全程串行，重查上次基线。首次必须明确目标不存在。重跑先用 CopyToBox 读旧包和旧稿，另存核验哈希，手改稿不得覆盖。截止倒退、新增缺口、旧 ID、出处或证据丢失、无法确认单写者、状态不明或读取失败均仅留 Box 或另存 YYYY-MM-DD.partial.json。不得混窗。
 4. **分别报告**。先将日报用 CopyFromBox 写到 Mac Wiki `{{reports_subdir}}/YYYY-MM-DD.md`，再用 CopyToBox 回读核对。Mac 离线只允许日报写授权备用 Drive 并回读。推文包单次 CopyFromBox 直写 `{{grok_pack_dir_display}}/YYYY-MM-DD.json`，用 CopyToBox 回读比整文件 SHA-256。无回读即未确认。拒绝、超限、超时或损坏不重试，保留 Box 文件并报告，禁止截短或拆传。两者不保证原子性，恢复须另行用核验过的旧副本。不得回填原稿。保留北京时间当天和前 6 天，只清理受管包，未同步到期前告警。
