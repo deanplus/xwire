@@ -15,3 +15,15 @@ def strict_links(text, rows):
     if any(handle == "i" or tid not in ids for handle, tid in pairs):
         raise ValueError("anonymous or unverified link")
     return pairs
+
+
+def strict_authors(pairs, rows):
+    handles, users = {}, {}
+    for row in rows:
+        handle = row["username"].lower()
+        if (not handle or handle == "i" or users.setdefault(row["author_id"], handle) != handle
+                or handles.setdefault(row["id"], handle) != handle):
+            raise ValueError("conflicting author")
+    if any(handles.get(tid) != handle for handle, tid in pairs):
+        raise ValueError("unverified citation author")
+    return dict(total_status_links=len(pairs), unique_status_ids=len({tid for _, tid in pairs}))

@@ -58,7 +58,11 @@ def legacy_example():
     raw = yaml.safe_load((REPO_ROOT / "profiles" / "example.yaml").read_text(encoding="utf-8"))
     box = raw["grok_box"]
     box["collection_policy"].pop("contract_version")
-    box["runtime_deps"] = box["runtime_deps"][:3]
+    deps = {d["name"]: d for d in box["runtime_deps"]}
+    links = deps["check_links"]
+    authors = dict(links, name="check_authors", source_in_repo="box_tools/check_authors.py",
+                   box_target_path=links["box_target_path"].replace("check_links.py", "check_authors.py"))
+    box["runtime_deps"] = [deps["process_x_pages"], links, authors]
     for dep in box["runtime_deps"]:
         dep["source_in_repo"] = dep["source_in_repo"].replace("/v2/", "/")
     for dep in box["runtime_deps"][1:]:

@@ -3,7 +3,7 @@
 
 Security & crash-safety invariants:
 - ZERO non-stdlib imports at top level: all business modules (`xwire_bundle`, `xwire_run`,
-  `check_links`, `check_authors`, `legacy_pages`) are loaded strictly from verified in-memory
+  `check_links`) are loaded strictly from verified in-memory
   source bytes AFTER preflight verification completes (never from `sys.path` or `.pyc`).
 - Uses stable `<box_workdir>/control/profile.lock` across releases (fail closed on lock
   contention/error; never delete or replace lock).
@@ -311,14 +311,15 @@ def _scan_release_dir_strict(release_dir: Path, expected_relpaths: set[str]) -> 
     return found
 
 
-def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object], dict[str, types.ModuleType], str]:
+def _preflight_checked(path: Path, *, verified=None, runtime=False) -> tuple[dict, dict[str, bytes], str]:
     require(not path.is_symlink(), f"unsafe path {path.name}")
-    bind_runtime = verified is not None
+    # Standalone verify checks local readers only. Never execute a supplied manifest.
+    runtime = runtime or verified is not None
     manifest_path = path.resolve()
-    if bind_runtime:
+    if verified is not None:
         require(str(path) == str(manifest_path) == verified[0]["manifest_box_target_path"],
                 "manifest outside verified release")
-    raw = read(manifest_path, require_owner=bind_runtime)
+    raw = read(manifest_path, require_owner=runtime)
     manifest_sha = sha(raw)
     m = loads(raw)
     require(isinstance(m, dict), "untrusted B3 baseline")
@@ -340,13 +341,18 @@ def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object],
             and manifest_path == Path(str(m["manifest_box_target_path"])).resolve(),
             "untrusted B3 release layout")
     trusted_sha_path = release_dir / "trusted.sha256"
-    require_trusted_sha = bind_runtime or trusted_sha_path.exists()
+    require_trusted_sha = runtime or os.path.lexists(trusted_sha_path)
+    if runtime:
+        require(release_dir == HERE.parent and HERE.name in ("scripts", "tools")
+                and box_workdir == HERE.parents[2] and release_dir.name == c["release_id"]
+                and manifest_path == path.absolute(), "mixed runtime")
+        require(stat.S_IMODE(trusted_sha_path.lstat().st_mode) == 0o400, "unsafe trusted.sha256 permissions")
     if require_trusted_sha:
         require(manifest_sha == read(trusted_sha_path, root=release_dir,
-                                     require_owner=bind_runtime).decode("utf-8").strip(),
+                                     require_owner=runtime).decode("utf-8").strip(),
                 "untrusted B3 baseline")
 
-    if bind_runtime:
+    if verified is not None:
         trusted_rec_path = box_workdir / "control" / "trusted.json"
         require(m == verified[0] and raw == verified[1][manifest_path.name], "manifest changed after bootstrap")
         rec = loads(read(trusted_rec_path, root=box_workdir, require_owner=True))
@@ -371,12 +377,13 @@ def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object],
         expected_by_rel[rel] = (name, dep["sha256"], release_dir / rel)
         seen_names.add(name)
 
+    require({"process_x_pages", "xwire_bundle", "xwire_run", "check_links"} <= seen_names, "missing runtime")
     manifest_rel = manifest_path.name
     expected_relpaths = set(expected_by_rel) | {manifest_rel}
     if require_trusted_sha:
         expected_relpaths.add("trusted.sha256")
     loaded = _scan_release_dir_strict(release_dir, expected_relpaths)
-    if bind_runtime:
+    if verified is not None:
         require(loaded == verified[1], "release changed after bootstrap")
         loaded = verified[1]
     require(sha(loaded[manifest_rel]) == manifest_sha, "manifest changed during preflight")
@@ -387,40 +394,36 @@ def _preflight_checked(path: Path, *, verified=None) -> tuple[dict[str, object],
     for rel, (name, exp_sha, mapped) in expected_by_rel.items():
         content = loaded[rel]
         require(sha(content) == exp_sha, f"drift: {name}")
-        if bind_runtime and name in ("process_x_pages", "xwire_bundle", "xwire_run", "legacy_pages"):
-            require(mapped.resolve() == (HERE / (name + ".py")).resolve(), "mixed runtime")
+        if runtime and name in ("process_x_pages", "xwire_bundle", "xwire_run", "check_links"):
+            folder = release_dir / "tools" if name == "check_links" else HERE
+            require(mapped == folder / (name + ".py"), "mixed runtime")
         files[name] = content
 
     require(digest(c).encode("utf-8") in files["prompt"], "mixed prompt")
-    if bind_runtime:
-        # Also verify our own running script file matches the verified bytes if present on disk.
-        self_file = Path(__file__).resolve()
-        if self_file.is_file():
-            require(sha(read(self_file, root=release_dir, require_owner=True)) == sha(files["process_x_pages"]),
-                    "running process_x_pages drift")
-
-    if not bind_runtime:
-        for name in ("check_links", "check_authors", "xwire_bundle"):
+    if runtime:
+        require(read(Path(__file__).resolve(), root=release_dir, require_owner=True) == files["process_x_pages"],
+                "running process_x_pages drift")
+    else:
+        for name in ("check_links", "xwire_bundle"):
             require(files[name] == _local_source_bytes(name), "untrusted checker version")
-        return m, {}, manifest_sha
+    return m, files, manifest_sha
 
+
+def _load_runtime(files: dict[str, bytes]) -> dict[str, types.ModuleType]:
     # Compile and execute strictly from verified in-memory bytes (xwire_bundle first, injected into xwire_run).
     mod_bundle = _exec_module("xwire_bundle", files["xwire_bundle"])
     mod_run = _exec_module("xwire_run", files["xwire_run"], injected={"xwire_bundle": mod_bundle})
-    tools = {
+    return {
         "xwire_bundle": mod_bundle,
         "xwire_run": mod_run,
         "check_links": _exec_module("check_links", files["check_links"]),
-        "check_authors": _exec_module("check_authors", files["check_authors"]),
-        "legacy_pages": _exec_module("legacy_pages", files["legacy_pages"]),
     }
-    return m, tools, manifest_sha
 
 
 def check(tools: dict[str, types.ModuleType], doc: dict[str, object], brief: bytes) -> dict[str, int]:
     rows = doc["tweets"] + doc["evidence_tweets"]  # type: ignore[operator]
     pairs = tools["check_links"].strict_links(brief.decode("utf-8"), rows)
-    return tools["check_authors"].strict_authors(pairs, rows)
+    return tools["check_links"].strict_authors(pairs, rows)
 
 
 def _candidate_index(body, brief, raw_bundle):
@@ -451,14 +454,16 @@ def _candidate_index(body, brief, raw_bundle):
 
 def verify(args: argparse.Namespace, verified=None) -> int:
     if args.manifest:
-        m, tools, _ = _preflight_checked(args.manifest, verified=verified)
+        m, files, _ = _preflight_checked(args.manifest, verified=verified)
         profile = m["profile"]
         require(args.profile is None or args.profile == profile, "profile mismatch")
     else:
         profile = args.profile
     if verified is None:
         tools = {name: _exec_module(name, _local_source_bytes(name))
-                 for name in ("xwire_bundle", "check_links", "check_authors")}
+                 for name in ("xwire_bundle", "check_links")}
+    else:
+        tools = _load_runtime(files)
     pack = tools["xwire_bundle"]
     target_path = args.bundle
     raw = read(target_path)
@@ -718,73 +723,26 @@ def _next_generation_number(state_dir: Path, committed_gen: int) -> int:
 
 
 def _load_parent_inputs(args: argparse.Namespace, manifest: dict[str, object], pack):
-    """Load and strictly verify confirmed Route A parent_state (and paired parent_bundle/brief if supplied)."""
+    """Resume from the last verified bundle and optionally its exact brief."""
     c = manifest["collection_contract"]
-    assert isinstance(c, dict)
-    parent_state = None
     parent_bundle = None
-    if args.parent_state is not None:
-        raw_state = read(args.parent_state)
-        parent_state = pack.validate_parent_state(
-            loads(raw_state),
+    if args.parent_bundle is not None:
+        raw_pb = read(args.parent_bundle)
+        pb_doc = loads(raw_pb)
+        bv = pb_doc.get("bundle_version") if isinstance(pb_doc, dict) else None
+        require(bv in (2, 3), "parent bundle must be version 2 or 3")
+        parent_bundle = pack.validate(
+            pb_doc,
             profile=args.profile,
-            environment=c["environment"],
+            environment=c["environment"] if bv == 3 else None,
         )
-        lc = parent_state["last_confirmed"]
-        if lc is not None and not lc.get("summary_only", False):
-            require(args.parent_bundle is not None,
-                    "missing --parent-bundle for in-retention non-summary parent state")
-            if lc.get("brief_sha256") is not None:
-                require(args.parent_brief is not None,
-                        "missing --parent-brief for in-retention non-summary parent state")
-        if args.parent_bundle is not None:
-            require(lc is not None and not lc.get("summary_only", False),
-                    "unexpected --parent-bundle for initial or summary_only parent state")
-            raw_pb = read(args.parent_bundle)
-            require(sha(raw_pb) == lc["bundle_sha256"], "parent bundle SHA-256 mismatch against parent state")
-            pb_doc = loads(raw_pb)
-            bv = pb_doc.get("bundle_version") if isinstance(pb_doc, dict) else None
-            require(bv == lc["bundle_version"], "parent bundle version mismatch against parent state")
-            parent_bundle = pack.validate(
-                pb_doc,
-                profile=args.profile,
-                date=lc["report_date"],
-                environment=c["environment"] if bv == 3 else None,
-            )
-            require(parent_bundle["verification"]["brief_sha256"] == lc.get("brief_sha256"),
-                    "parent brief not bound to bundle")
-            if bv == 3:
-                require(parent_bundle["audit"]["sequence"] == lc["sequence"]
-                        and parent_bundle["coverage_detail"]["effective_cutoff"] == lc.get("effective_cutoff"),
-                        "parent sequence or cutoff mismatch")
-            if lc.get("run_id") is not None:
-                require(parent_bundle["audit"]["run_id"] == lc["run_id"], "parent bundle run_id mismatch")
-            if lc.get("contract_sha256") is not None:
-                require(parent_bundle["audit"]["contract_sha256"] == lc["contract_sha256"],
-                        "parent bundle contract_sha256 mismatch")
         if args.parent_brief is not None:
-            require(lc is not None and not lc.get("summary_only", False) and lc.get("brief_sha256"),
-                    "unexpected --parent-brief for parent state")
             raw_pbr = read(args.parent_brief)
-            require(sha(raw_pbr) == lc["brief_sha256"], "parent brief SHA-256 mismatch against parent state")
+            require(sha(raw_pbr) == parent_bundle["verification"]["brief_sha256"],
+                    "parent brief SHA-256 mismatch against parent bundle")
     else:
-        if args.parent_bundle is not None:
-            raw_pb = read(args.parent_bundle)
-            pb_doc = loads(raw_pb)
-            bv = pb_doc.get("bundle_version") if isinstance(pb_doc, dict) else None
-            require(bv in (2, 3), "parent bundle must be version 2 or 3")
-            parent_bundle = pack.validate(
-                pb_doc,
-                profile=args.profile,
-                environment=c["environment"] if bv == 3 else None,
-            )
-            if args.parent_brief is not None:
-                raw_pbr = read(args.parent_brief)
-                require(sha(raw_pbr) == parent_bundle["verification"]["brief_sha256"],
-                        "parent brief SHA-256 mismatch against parent bundle")
-        else:
-            require(args.parent_brief is None, "--parent-brief requires --parent-bundle")
-    return parent_state, parent_bundle
+        require(args.parent_brief is None, "--parent-brief requires --parent-bundle")
+    return parent_bundle
 
 
 def _verify_existing_candidate(
@@ -853,7 +811,6 @@ def process(
 ) -> None:
     pack = tools["xwire_bundle"]
     run = tools["xwire_run"]
-    lib = tools["legacy_pages"]
     c = manifest["collection_contract"]
     assert isinstance(c, dict)
 
@@ -887,9 +844,9 @@ def process(
     if not sealing:
         require(not os.path.lexists(cand_dir), "run already sealed")
 
-    parent_state, parent_bundle = _load_parent_inputs(args, manifest, pack)
+    parent_bundle = _load_parent_inputs(args, manifest, pack)
     prev_eval = {"choices": committed["choices"]} if committed is not None else None
-    body, fixed, choices = run.evaluate(args, work, manifest, lib, parent_state, parent_bundle, prev_eval)
+    body, fixed, choices = run.evaluate(args, work, manifest, parent_bundle, prev_eval)
 
     # Verify immutable first-gen baseline and append-only frozen pages
     current_pages = {
@@ -928,7 +885,7 @@ def process(
         snapshot_path = gen_dir / "snapshot.json"
 
         summary_bytes = (json.dumps(body, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        digest_bytes = run.reader(body, args, lib).encode("utf-8")
+        digest_bytes = run.reader(body, args).encode("utf-8")
         parent_identity = {
             "prev_cutoff": args.prev_cutoff,
             "parent_state_identity": fixed["parent_identity"],
@@ -1012,7 +969,7 @@ def process(
     body["verification"] = dict(receipt, receipt_sha256=digest(receipt))
     pack.validate(body, profile=args.profile, environment=c["environment"])
     run.guard(parent_bundle, body)
-    rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest, verified=args.verified)
+    rechecked_m, _, rechecked_sha = _preflight_checked(args.manifest, verified=args.verified, runtime=True)
     require(rechecked_m == manifest and rechecked_sha == manifest_sha, "manifest changed")
 
     # Idempotent readback if this exact run_id was already sealed identically
@@ -1086,14 +1043,14 @@ def main(argv: list[str] | None = None, *, verified=None) -> int:
             p.add_argument("--start", required=True)
             p.add_argument("--end", required=True)
             p.add_argument("--prev-cutoff", help="RFC3339, first, or unknown", default="unknown")
-            p.add_argument("--parent-state", type=Path, default=None,
-                           help="Confirmed Mac parent state.json fixture")
             p.add_argument("--parent-bundle", type=Path, default=None,
-                           help="Verified parent bundle JSON matching parent state")
+                           help="Verified parent bundle JSON")
             p.add_argument("--parent-brief", type=Path, default=None,
-                           help="Optional verified parent brief Markdown matching parent state")
+                           help="Optional verified parent brief Markdown")
             p.add_argument("--heavy-authors", default="")
     check_argv = sys.argv if argv is None else argv
+    if any(a.split("=")[0] == "--parent-state" for a in check_argv):
+        parser.error("--parent-state retired: use --parent-bundle and optional --parent-brief")
     if any(a.split("=")[0] == "--export-bundle" for a in check_argv):
         parser.error("--export-bundle retired: migrate to preview + seal with a v2 manifest")
     args = parser.parse_args(argv)
@@ -1102,25 +1059,36 @@ def main(argv: list[str] | None = None, *, verified=None) -> int:
             args.manifest = Path(verified[0]["manifest_box_target_path"])
         return verify(args, verified)
 
-    manifest, tools, manifest_sha = _preflight_checked(args.manifest, verified=verified)
-    args.verified = verified
-    require(args.profile == manifest["profile"], "wrong identity")
-    box_workdir = Path(manifest["collection_contract"]["workdir"])
-
-    lock_fd: int | None = None
-    if verified is None:
-        import fcntl
-        _ensure_private_dir(box_workdir, mode=0o700)
-        control_dir = _check_no_symlinks_under(box_workdir / "control", box_workdir)
-        _ensure_private_dir(control_dir, mode=0o700)
-        lock_path = _check_no_symlinks_under(control_dir / "profile.lock", box_workdir)
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            os.close(lock_fd)
-            raise ValueError(f"profile lock busy: {lock_path}") from exc
+    lock_fd = None
     try:
+        if verified is None:
+            import fcntl
+            require(sys.flags.isolated and sys.flags.dont_write_bytecode, "use python3 -I -B")
+            require(Path(__file__).absolute() == HERE / "process_x_pages.py"
+                    and HERE.parent.parent.name == "releases", "unsafe entry path")
+            # The installer creates this lock once. Never recreate it under a running publisher.
+            root = HERE.parents[2]
+            for directory in (root, root / "control"):
+                st = directory.lstat()
+                require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
+                        and stat.S_IMODE(st.st_mode) == 0o700, "unsafe work/control directory")
+            lock = root / "control/profile.lock"
+            require(stat.S_ISREG(lock.lstat().st_mode), "unsafe profile.lock")
+            lock_fd = os.open(lock, os.O_RDWR | O_NOFOLLOW)
+            st = os.fstat(lock_fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid(), "unsafe profile.lock")
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise ValueError("profile lock busy") from exc
+            require(os.path.samestat(st, lock.lstat()), "profile.lock changed")
+
+        manifest, files, manifest_sha = _preflight_checked(args.manifest, verified=verified, runtime=True)
+        args.verified = verified
+        require(args.profile == manifest["profile"] and re.fullmatch(r"[a-zA-Z0-9_-]{1,48}", args.profile),
+                "wrong identity")
+        box_workdir = Path(manifest["collection_contract"]["workdir"])
+        tools = _load_runtime(files)
         env_root = _check_no_symlinks_under(box_workdir / str(manifest["environment"]) / args.profile, box_workdir)
         _ensure_private_dir(env_root, mode=0o700)
 
@@ -1136,11 +1104,7 @@ def main(argv: list[str] | None = None, *, verified=None) -> int:
         return 0
     finally:
         if lock_fd is not None:
-            try:
-                import fcntl
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

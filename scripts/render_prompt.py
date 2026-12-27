@@ -268,7 +268,7 @@ def render_profile(
         )
         contract_note = (
             f"v2 {contract['environment']}（发布号 `{contract['release_id']}`），策略 SHA-256 "
-            f"{xwire_bundle.digest(contract)}，引导器 SHA-256 {bootstrap_sha256}。{env_delivery_note}"
+            f"{xwire_bundle.digest(contract)}。{env_delivery_note}"
         )
         if contract["hotspot_kind"]:
             contract_note += f" 热点查询 {contract['hotspot_kind']}，排序 {contract['hotspot_order']}。"
@@ -401,7 +401,7 @@ def render_profile(
     manifest_source_display = f"build/{environment_display}/{manifest_name}" if contract else f"build/{manifest_name}"
     prompt_source_display = f"build/{environment_display}/{prompt_build_filename}" if contract else f"build/{prompt_build_filename}"
     environment_b3_note = (
-        "v2 正式直写模式（`prod`），仅拉取已冻结发布目录，禁止混用旧生产或影子目录。"
+        "v2 正式直写模式（`prod`），按同一清单装入整版，禁止混用旧生产或影子目录。"
         if environment_display == "prod"
         else f"v2 为隔离影子模式（`{environment_display}`），禁止拉取生产版混用。"
     )
@@ -447,6 +447,7 @@ def render_profile(
         .strip()
         .replace("{{grok_pack_dir_display}}", grok_pack_dir_display)
         .replace("{{xwire_repo_display}}", xwire_repo_display)
+        .replace("{{manifest_source_display}}", manifest_source_display)
         .replace("{{box_workdir}}", box_workdir)
         .replace("{{box_release_dir}}", box_release_dir)
         .replace("{{manifest_box_target_path}}", manifest_box_target_path)
@@ -475,7 +476,7 @@ def render_profile(
         "{{box_lock_path}}": box_lock_path,
         "{{release_id}}": release_id_display,
         "{{environment}}": environment_display,
-        "{{bootstrap_sha256}}": bootstrap_sha_display,
+        "{{process_x_pages_box_target_path}}": process_x_pages_box_target_path,
         "{{box_prompt_filename}}": box_prompt_filename,
         "{{schedule_prompt}}": schedule_prompt_rendered,
         "{{audience}}": str(ed.get("audience") or "").strip(),

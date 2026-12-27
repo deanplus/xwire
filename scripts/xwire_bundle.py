@@ -168,122 +168,6 @@ def _validate_history_warning(row):
         _validate_interval(row["interval"], "warning interval")
 
 
-def compute_data_state_sha256(state):
-    """Canonical digest of continuation-relevant data fields in parent state.json.
-
-    Intentionally excludes delivery flags (wiki/pack/chat), heartbeats, alerts, and
-    evictable managed_dates entries so non-data updates never invalidate in-flight runs.
-    """
-    require(isinstance(state, dict), "state must be a dict")
-    lc = state.get("last_confirmed")
-    lc_data = None
-    if lc is not None:
-        require(isinstance(lc, dict), "last_confirmed must be a dict or null")
-        lc_data = {
-            "run_id": lc.get("run_id"),
-            "report_date": lc.get("report_date"),
-            "sequence": lc.get("sequence"),
-            "effective_cutoff": lc.get("effective_cutoff"),
-            "contract_sha256": lc.get("contract_sha256"),
-            "bundle_version": lc.get("bundle_version"),
-            "bundle_sha256": lc.get("bundle_sha256"),
-            "brief_sha256": lc.get("brief_sha256"),
-            "summary_only": lc.get("summary_only", False),
-        }
-    payload = {
-        "schema_version": state.get("schema_version"),
-        "protocol_version": state.get("protocol_version"),
-        "profile": state.get("profile"),
-        "environment": state.get("environment"),
-        "revision": state.get("revision"),
-        "initial_mode": state.get("initial_mode"),
-        "last_confirmed": lc_data,
-        "active_gaps": state.get("active_gaps", []),
-        "expired_gaps": state.get("expired_gaps", []),
-        "history_warnings": state.get("history_warnings", []),
-    }
-    return digest(payload)
-
-
-def validate_parent_state(state, *, profile=None, environment=None):
-    """Strictly validate a Route A confirmed parent state (state.json)."""
-    require(isinstance(state, dict), "parent state must be a JSON object")
-    require(is_int(state.get("schema_version")) and state["schema_version"] == 1
-            and is_int(state.get("protocol_version")) and state["protocol_version"] == 3,
-            "unsupported parent state schema/protocol")
-    pname = state.get("profile")
-    env = state.get("environment")
-    require(match(PROFILE_RE, pname) and (profile is None or pname == profile), "parent state profile mismatch")
-    require(isinstance(env, str) and env in ALLOWED_ENVIRONMENTS
-            and (environment is None or env == environment), "parent state environment mismatch")
-    rev = state.get("revision")
-    require(is_int(rev) and rev >= 0, "invalid parent state revision")
-    if state.get("cutover_date") is not None:
-        require(_valid_date_str(state["cutover_date"]), "invalid cutover_date")
-    if state.get("current_release_id") is not None:
-        require(match(RELEASE_ID_RE, state["current_release_id"]), "invalid current_release_id")
-
-    active_gaps = state.get("active_gaps", [])
-    expired_gaps = state.get("expired_gaps", [])
-    warnings = state.get("history_warnings", [])
-    require(isinstance(active_gaps, list) and isinstance(expired_gaps, list) and isinstance(warnings, list),
-            "invalid gap/warning lists in parent state")
-    for row in active_gaps:
-        _validate_gap_entry(row, expired=False)
-    for row in expired_gaps:
-        _validate_gap_entry(row, expired=True)
-    for row in warnings:
-        _validate_history_warning(row)
-
-    lc = state.get("last_confirmed")
-    init_mode = state.get("initial_mode")
-    if rev == 0:
-        require(lc is None and init_mode in ("first", "unknown"),
-                "initial revision=0 parent state must have last_confirmed=null and initial_mode in (first, unknown)")
-    else:
-        require(isinstance(lc, dict), "revision>=1 parent state requires last_confirmed")
-        require(is_int(lc.get("sequence")) and lc["sequence"] >= 1, "invalid last_confirmed.sequence")
-        require(_valid_date_str(lc.get("report_date")), "invalid last_confirmed.report_date")
-        require(match(RUN_ID, lc.get("run_id")), "invalid last_confirmed.run_id")
-        if lc.get("effective_cutoff") is not None:
-            ts = timestamp(lc["effective_cutoff"])
-            require(ts.microsecond == 0, "non-second effective_cutoff")
-        if lc.get("contract_sha256") is not None:
-            require(match(HASH, lc["contract_sha256"]), "invalid last_confirmed.contract_sha256")
-        summary_only = lc.get("summary_only", False)
-        require(type(summary_only) is bool, "invalid last_confirmed.summary_only")
-        if not summary_only:
-            require(is_int(lc.get("bundle_version")) and lc["bundle_version"] in (2, 3),
-                    "invalid last_confirmed.bundle_version")
-            require(match(HASH, lc.get("bundle_sha256")), "missing last_confirmed.bundle_sha256")
-            require(match(HASH, lc.get("brief_sha256")), "invalid last_confirmed.brief_sha256")
-        else:
-            if lc.get("bundle_sha256") is not None:
-                require(match(HASH, lc["bundle_sha256"]), "invalid summary_only bundle_sha256")
-            if lc.get("brief_sha256") is not None:
-                require(match(HASH, lc["brief_sha256"]), "invalid summary_only brief_sha256")
-
-    dpi = state.get("data_parent_identity")
-    require(isinstance(dpi, dict) and is_int(dpi.get("revision")) and dpi["revision"] == rev
-            and match(HASH, dpi.get("data_state_sha256"))
-            and dpi["data_state_sha256"] == compute_data_state_sha256(state),
-            "parent state data_parent_identity digest mismatch")
-
-    managed_dates = state.get("managed_dates", {})
-    require(isinstance(managed_dates, dict), "invalid managed_dates")
-    for dkey, entry in managed_dates.items():
-        require(_valid_date_str(dkey) and isinstance(entry, dict), f"invalid managed_dates[{dkey!r}]")
-        require(match(RUN_ID, entry.get("run_id"))
-                and is_int(entry.get("bundle_version")) and entry["bundle_version"] in (2, 3)
-                and match(HASH, entry.get("bundle_sha256"))
-                and is_int(entry.get("bundle_bytes")) and entry["bundle_bytes"] > 0
-                and type(entry.get("received_confirmed")) is bool
-                and type(entry.get("pack_delivery_confirmed")) is bool
-                and type(entry.get("expired", False)) is bool,
-                f"invalid managed_dates entry for {dkey}")
-    return state
-
-
 def check_receipt(doc, *, checker_version="xwire-2"):
     receipt = doc.get("verification")
     require(isinstance(receipt, dict), "missing receipt")
@@ -597,8 +481,9 @@ def _validate_v3(doc, *, profile=None, date=None, environment=None):
     parent_id = audit.get("parent_identity")
     if parent_id is None:
         if previous_token in ("first", "unknown"):
-            require(prev_dt is None and audit["sequence"] == 1,
-                    "unanchored initial run requires prev_cutoff_bj=null and sequence=1")
+            # A verified parent can itself lack an effective cutoff. Its sequence still advances.
+            require(prev_dt is None and (previous_token == "unknown" or audit["sequence"] == 1),
+                    "first requires sequence=1, first/unknown require prev_cutoff_bj=null")
         else:
             require(prev_dt is not None and audit["sequence"] >= 2,
                     "direct parent-bundle continuation requires prev_cutoff_bj and sequence>=2")
@@ -888,7 +773,6 @@ def _ai_hourly_proved_for_intersection(tag, ix_a, ix_b, tasks_by_tag, require_ho
 
 def carry_v3(
     *,
-    parent_state,
     parent_bundle,
     tasks,
     start,
@@ -904,13 +788,7 @@ def carry_v3(
     expired_raw = []
     base_warnings = []
 
-    if parent_state is not None:
-        active = [dict(row) for row in parent_state.get("active_gaps", [])]
-        expired_raw = [dict(row) for row in parent_state.get("expired_gaps", [])]
-        for w in parent_state.get("history_warnings", []):
-            if w.get("kind") in ("unknown_origin", "expired_summary_only"):
-                base_warnings.append(dict(w))
-    elif parent_bundle is not None:
+    if parent_bundle is not None:
         if parent_bundle.get("bundle_version") == 3:
             pb_detail = parent_bundle["coverage_detail"]
             active = [dict(row) for row in pb_detail.get("active_gaps", [])]
@@ -951,12 +829,6 @@ def carry_v3(
 
     if previous_token == "unknown":
         base_warnings.append(dict(kind="unknown_origin", source="history", reason="unknown_previous_cutoff"))
-    if parent_state is not None and parent_state.get("last_confirmed") and parent_state["last_confirmed"].get("summary_only"):
-        base_warnings.append(dict(
-            kind="expired_summary_only",
-            source="history",
-            reason="parent_artifacts_expired_reverify_unavailable",
-        ))
 
     tasks_by_tag = {t["tag"]: t for t in tasks}
     require_hourly = bool(contract["hourly"])
@@ -966,7 +838,8 @@ def carry_v3(
         tag = t["tag"]
         fam = _source_family(tag)
         if (not t["met"] or t["tail"] or not t.get("target")
-                or fam in ("by_ids", "hotspot")
+                or fam == "by_ids"
+                or (fam == "hotspot" and (t["kind"] != "exhaustive" or t["effective_unknown"]))
                 or (fam.startswith("site:") and t["kind"] != "exhaustive")):
             continue
         ta, tb = _instant(t["target"][0]), _instant(t["target"][1])
@@ -987,7 +860,8 @@ def carry_v3(
                 updated.append(row)
                 continue
             ga, gb = _instant(row["interval"][0]), _instant(row["interval"][1])
-            if tb <= ga or ta >= gb:
+            # A rolling search for the same event must not erase a prior window's tail.
+            if tb <= ga or ta >= gb or (fam == "hotspot" and (ta, tb) != (ga, gb)):
                 updated.append(row)
                 continue
             ia, ib = max(ga, ta), min(gb, tb)
@@ -1239,125 +1113,3 @@ def _history_summary(final_active, final_expired, base_warnings, previous_token)
                                    interval=[g["earliest_utc"], g["latest_utc"]], expired=True))
 
     return final_active, final_expired, final_warnings, hstatus, unscanned_view
-
-
-def reconcile_cross_day_continuation(parent_state, candidate_doc, *, require_hourly=None, source_queryable_days=None):
-    """Verify whether a v3 candidate bundle reconciles list continuity `[P, T)` from `parent_state`.
-
-    Per Route A §4.2.5: cross-day advancement requires only list-cursor continuity (list + gap,
-    plus counts_list + counts_gap when hourly reconciliation is required). Missing intermediate-day
-    search samples or hotspots do NOT block advancing the list cursor and are reported separately.
-    """
-    validate_parent_state(parent_state)
-    validate(candidate_doc, profile=parent_state["profile"], environment=parent_state["environment"])
-    require(candidate_doc["bundle_version"] == 3, "cross-day reconciliation requires v3 candidate")
-
-    audit = candidate_doc["audit"]
-    detail = candidate_doc["coverage_detail"]
-    pid = audit.get("parent_identity")
-    dpi = parent_state["data_parent_identity"]
-    require(isinstance(pid, dict)
-            and pid["revision"] == dpi["revision"]
-            and pid["data_state_sha256"] == dpi["data_state_sha256"],
-            "candidate parent_identity mismatch")
-
-    lc = parent_state["last_confirmed"]
-    require(lc is not None, "cross-day continuation requires confirmed parent")
-    require(audit["sequence"] == lc["sequence"] + 1, "candidate sequence mismatch")
-    list_task = detail["tasks"][0]
-    require(list_task["tag"] == "list" and list_task["valid_content"] is True,
-            "main list has no valid content; cannot advance cursor")
-
-    end_dt = _instant(candidate_doc["cutoff_bj"])
-    p_raw = lc.get("effective_cutoff")
-    require(p_raw is not None, "unknown parent effective_cutoff requires explicit migration")
-    p_dt = _instant(p_raw)
-    require(p_dt <= end_dt, "effective_cutoff regression")
-
-    require(pid.get("parent_report_date") == lc["report_date"] and pid.get("parent_run_id") == lc.get("run_id")
-            and pid.get("summary_only") == lc.get("summary_only", False)
-            and _instant(pid.get("parent_effective_cutoff")) == p_dt, "parent metadata mismatch")
-    hourly = "counts_list" in {t["tag"] for t in detail["tasks"]}
-    if require_hourly is not None:
-        require(hourly == require_hourly, "hourly policy mismatch")
-    sqd = detail["source_queryable_days"]
-    if source_queryable_days is None:
-        require(all(days is None for days in sqd.values()), "finite horizons require trusted source_queryable_days")
-    else:
-        require(digest(sqd) == digest(source_queryable_days), "source_queryable_days policy mismatch")
-    expected = carry_v3(parent_state=parent_state, parent_bundle=None, tasks=detail["tasks"],
-                        start=end_dt - DAY, end=end_dt, prev=p_dt, previous_token=audit["previous"],
-                        contract={"hourly": hourly, "list_query": list_task["query"]},
-                        policy_sha=audit["contract_sha256"], source_queryable_days=sqd)
-    for key, value in zip(("active_gaps", "expired_gaps", "history_warnings", "history_status", "unscanned_history"), expected):
-        require(digest(detail.get(key)) == digest(value), "continuation mismatch: " + key)
-
-    # Check intermediate days missed for non-list delivery alerting
-    parent_day = dt.date.fromisoformat(lc["report_date"])
-    cand_day = dt.date.fromisoformat(candidate_doc["report_date"])
-    require(cand_day > parent_day, "cross-day reconciliation requires a newer day")
-    require(pid["summary_only"] == ((cand_day - parent_day).days >= RETENTION_DAYS_BJ),
-            "parent retention mismatch")
-    skipped_days = []
-    cur_d = parent_day + dt.timedelta(days=1)
-    while cur_d < cand_day:
-        skipped_days.append(cur_d.isoformat())
-        cur_d += dt.timedelta(days=1)
-    return {
-        "reconciled": True,
-        "parent_report_date": lc["report_date"],
-        "candidate_report_date": candidate_doc["report_date"],
-        "new_effective_cutoff": detail["effective_cutoff"],
-        "undelivered_intermediate_dates": skipped_days,
-        "non_list_intermediate_note": (
-            "intermediate non-list search/hotspot outputs remain undelivered and do not block list cursor advancement"
-            if skipped_days
-            else None
-        ),
-    }
-
-
-def verify_managed_pack_against_state(
-    raw_bytes,
-    doc,
-    state,
-    *,
-    report_date=None,
-    today_bj=None,
-    retention_days_bj=RETENTION_DAYS_BJ,
-):
-    """Verify a pack file against confirmed Mac parent state.json before consumer import."""
-    validate_parent_state(state)
-    expected_profile = state["profile"]
-    expected_env = state["environment"]
-    bv = doc.get("bundle_version") if isinstance(doc, dict) else None
-    validate(
-        doc,
-        profile=expected_profile,
-        date=report_date,
-        environment=expected_env if bv == 3 else None,
-    )
-    rdate = doc["report_date"]
-    if report_date is not None:
-        require(rdate == report_date, "report_date filename mismatch")
-    managed = state.get("managed_dates") or {}
-    entry = managed.get(rdate)
-    require(isinstance(entry, dict), f"managed date {rdate} not confirmed in state.json")
-    require(entry.get("received_confirmed") is True, f"managed date {rdate} not received_confirmed")
-    require(entry.get("pack_delivery_confirmed") is True, f"managed date {rdate} pack_delivery_confirmed is false")
-    require(entry.get("expired", False) is not True, f"managed date {rdate} marked expired")
-
-    if today_bj is None:
-        today_bj = dt.datetime.now(BJ).date()
-    rdate_obj = dt.date.fromisoformat(rdate)
-    earliest_retained = today_bj - dt.timedelta(days=retention_days_bj - 1)
-    require(earliest_retained <= rdate_obj <= today_bj,
-            f"managed date {rdate} outside {retention_days_bj}-day BJ retention window")
-
-    actual_sha = hashlib.sha256(raw_bytes).hexdigest()
-    require(actual_sha == entry["bundle_sha256"] and len(raw_bytes) == entry["bundle_bytes"],
-            f"managed pack SHA-256 or size mismatch for {rdate}")
-    require(doc["bundle_version"] == entry["bundle_version"]
-            and doc["audit"]["run_id"] == entry["run_id"],
-            f"managed pack version/run_id mismatch for {rdate}")
-    return entry

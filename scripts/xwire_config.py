@@ -259,22 +259,21 @@ def box_contract(profile):
     check(box["manifest_box_target_path"].startswith(rel_prefix)
           and box["prompt_box_target_path"].startswith(rel_prefix)
           and box["box_roster_path"].startswith(rel_prefix), "release targets outside box_release_dir")
-    for name in ("process_x_pages", "check_links", "check_authors", "xwire_bundle", "xwire_run", "legacy_pages"):
+    for name in ("process_x_pages", "check_links", "xwire_bundle", "xwire_run"):
         dep = deps.get(name, {})
         root = "scripts" if name == "xwire_bundle" else "box_tools/v2"
-        source = "box_tools/process_x_pages.py" if name == "legacy_pages" else f"{root}/{name}.py"
+        source = f"{root}/{name}.py"
         check(dep.get("required") is True and dep["source_in_repo"] == source
               and dep["box_target_path"].startswith(rel_prefix)
               and Path(dep["box_target_path"]).name == name + ".py", name)
-        if name in ("xwire_bundle", "xwire_run", "legacy_pages"):
+        if name in ("xwire_bundle", "xwire_run"):
             check(Path(dep["box_target_path"]).parent == Path(deps["process_x_pages"]["box_target_path"]).parent,
                   "place helpers next to process_x_pages")
     proc_parent = Path(deps["process_x_pages"]["box_target_path"]).parent
     check(proc_parent in (Path(release_dir) / "scripts", Path(release_dir) / "tools"),
           "process_x_pages must reside in releases/<id>/scripts or releases/<id>/tools")
-    for chk in ("check_links", "check_authors"):
-        check(Path(deps[chk]["box_target_path"]).parent == Path(release_dir) / "tools",
-              "checkers must reside in releases/<id>/tools")
+    check(Path(deps["check_links"]["box_target_path"]).parent == Path(release_dir) / "tools",
+          "check_links must reside in releases/<id>/tools")
     expected_families = ["list"]
     if cp["require_hourly_reconciliation"]:
         expected_families.append("counts")
@@ -358,38 +357,8 @@ def validate_profile(
             wiki_root,
             "paths.legacy_grok_pack_subdir",
         )
-    managed_cutover_date: str | None = None
-    if paths_cfg.get("managed_cutover_date") is not None:
-        raw_cut = paths_cfg.get("managed_cutover_date")
-        if not isinstance(raw_cut, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_cut):
-            raise ConfigError(f"paths.managed_cutover_date must be YYYY-MM-DD, got {raw_cut!r}")
-        try:
-            if dt.date.fromisoformat(raw_cut).isoformat() != raw_cut:
-                raise ValueError("non-canonical date")
-        except ValueError as exc:
-            raise ConfigError(f"Invalid paths.managed_cutover_date: {raw_cut!r}") from exc
-        managed_cutover_date = raw_cut
-    managed_environment: str | None = None
-    if paths_cfg.get("managed_environment") is not None:
-        raw_menv = paths_cfg.get("managed_environment")
-        if not isinstance(raw_menv, str) or raw_menv not in ALLOWED_V2_ENVIRONMENTS:
-            raise ConfigError(
-                f"paths.managed_environment must be one of {ALLOWED_V2_ENVIRONMENTS}, got {raw_menv!r}"
-            )
-        managed_environment = raw_menv
-    managed_state_file: Path | None = None
-    if paths_cfg.get("managed_state_file") is not None:
-        managed_state_file = resolve_anchored_path(
-            paths_cfg.get("managed_state_file"),
-            data_root,
-            "paths.managed_state_file",
-        )
-    if (managed_cutover_date is not None or managed_state_file is not None or managed_environment is not None):
-        if not (managed_cutover_date and managed_state_file and managed_environment):
-            raise ConfigError(
-                "paths.managed_cutover_date, paths.managed_environment, and paths.managed_state_file "
-                "must be declared together"
-            )
+    if any(str(key).startswith("managed_") for key in paths_cfg):
+        raise ConfigError("managed_* receiver settings retired, use grok_pack_dir")
 
     # 3) xurl
     xurl_cfg = raw.get("xurl")
@@ -603,9 +572,6 @@ def validate_profile(
             "roster_path": str(roster_path),
             "grok_pack_dir": str(grok_pack_dir),
             "legacy_grok_pack_dir": str(legacy_grok_pack_dir) if legacy_grok_pack_dir else None,
-            "managed_cutover_date": managed_cutover_date,
-            "managed_environment": managed_environment,
-            "managed_state_file": str(managed_state_file) if managed_state_file else None,
             "work_root": str(work_root),
         },
         "xurl": {
@@ -696,11 +662,6 @@ def to_xurl_profile_dict(validated: dict[str, Any]) -> dict[str, Any]:
         "grok_pack_dir": Path(paths["grok_pack_dir"]),
         "legacy_grok_pack_dir": Path(paths["legacy_grok_pack_dir"])
         if paths.get("legacy_grok_pack_dir")
-        else None,
-        "managed_cutover_date": paths.get("managed_cutover_date"),
-        "managed_environment": paths.get("managed_environment"),
-        "managed_state_file": Path(paths["managed_state_file"])
-        if paths.get("managed_state_file")
         else None,
         "search_groups": list(xcfg["search_groups"]),
         "default_budget_usd": float(xcfg["default_budget_usd"]),

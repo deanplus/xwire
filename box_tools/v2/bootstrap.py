@@ -429,8 +429,8 @@ def _expected_release_entries(manifest: dict[str, object], box_workdir: str, rel
         require(rel not in entries and not rel.startswith("."), f"target collision or hidden path: {rel!r}")
         entries[rel] = expected_sha
         dep_names.add(name)
-    required_names = {"prompt", "roster", "process_x_pages", "check_links", "check_authors",
-                      "xwire_bundle", "xwire_run", "legacy_pages"}
+    required_names = {"prompt", "roster", "process_x_pages", "check_links",
+                      "xwire_bundle", "xwire_run"}
     require(required_names <= dep_names, f"missing required release deps: {sorted(required_names - dep_names)}")
     return entries
 

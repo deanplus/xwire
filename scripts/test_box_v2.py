@@ -1,7 +1,8 @@
-"""Isolated clean-profile B3, Box, and offline Mac round trips (v3 candidate seal + parent state)."""
+"""Isolated clean-profile B3, Box, and offline Mac round trips (v3 candidate seal + parent bundle)."""
 import datetime as dt
 import hashlib
 import json
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,6 @@ import unittest
 
 import yaml
 import render_prompt
-import xwire_bundle as bundle
 import xwire_config as config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,112 +27,6 @@ def write(file, obj):
     file.parent.mkdir(exist_ok=True, parents=True)
     file.write_text(json.dumps(obj))
     return file
-
-
-def make_parent_state(
-    path,
-    *,
-    profile="example_ai",
-    environment="shadow",
-    release_id="r1",
-    revision=1,
-    bundle_path=None,
-    brief_path=None,
-    effective_cutoff=None,
-    report_date=None,
-    sequence=1,
-    contract_sha256=None,
-    summary_only=False,
-    active_gaps=None,
-    expired_gaps=None,
-    history_warnings=None,
-    initial_mode=None,
-):
-    if revision == 0:
-        state = {
-            "schema_version": 1,
-            "protocol_version": 3,
-            "profile": profile,
-            "environment": environment,
-            "current_release_id": release_id,
-            "revision": 0,
-            "initial_mode": initial_mode or "first",
-            "last_confirmed": None,
-            "active_gaps": list(active_gaps or []),
-            "expired_gaps": list(expired_gaps or []),
-            "history_warnings": list(history_warnings or []),
-            "managed_dates": {},
-        }
-    else:
-        b_sha = None
-        b_bytes = None
-        b_ver = 3
-        run_id = "prior_run"
-        if bundle_path is not None:
-            raw_b = Path(bundle_path).read_bytes()
-            b_doc = json.loads(raw_b)
-            b_sha = hashlib.sha256(raw_b).hexdigest()
-            b_bytes = len(raw_b)
-            b_ver = b_doc["bundle_version"]
-            run_id = b_doc["audit"]["run_id"]
-            effective_cutoff = b_doc["coverage_detail"]["effective_cutoff"] if effective_cutoff is None else effective_cutoff
-            report_date = b_doc["report_date"] if report_date is None else report_date
-            sequence = b_doc["audit"]["sequence"]
-            contract_sha256 = b_doc["audit"]["contract_sha256"]
-            if active_gaps is None and "active_gaps" in b_doc["coverage_detail"]:
-                active_gaps = b_doc["coverage_detail"]["active_gaps"]
-            if expired_gaps is None and "expired_gaps" in b_doc["coverage_detail"]:
-                expired_gaps = b_doc["coverage_detail"]["expired_gaps"]
-            if history_warnings is None and "history_warnings" in b_doc["coverage_detail"]:
-                history_warnings = b_doc["coverage_detail"]["history_warnings"]
-        br_sha = hashlib.sha256(Path(brief_path).read_bytes()).hexdigest() if brief_path is not None else None
-        state = {
-            "schema_version": 1,
-            "protocol_version": 3,
-            "profile": profile,
-            "environment": environment,
-            "current_release_id": release_id,
-            "revision": revision,
-            "last_confirmed": {
-                "run_id": run_id,
-                "report_date": report_date or "2026-12-25",
-                "sequence": sequence,
-                "effective_cutoff": effective_cutoff,
-                "contract_sha256": contract_sha256,
-                "bundle_version": None if summary_only else b_ver,
-                "bundle_sha256": None if summary_only else b_sha,
-                "brief_sha256": None if summary_only else br_sha,
-                "summary_only": summary_only,
-            },
-            "active_gaps": list(active_gaps or []),
-            "expired_gaps": list(expired_gaps or []),
-            "history_warnings": list(history_warnings or []),
-            "managed_dates": (
-                {
-                    report_date: {
-                        "delivery_id": f"del_{run_id}",
-                        "run_id": run_id,
-                        "bundle_version": b_ver,
-                        "bundle_sha256": b_sha,
-                        "bundle_bytes": b_bytes,
-                        "brief_sha256": br_sha,
-                        "brief_bytes": len(Path(brief_path).read_bytes()) if brief_path else 0,
-                        "received_confirmed": True,
-                        "pack_delivery_confirmed": True,
-                        "wiki_delivery_confirmed": False,
-                        "chat_delivery_confirmed": False,
-                        "expired": False,
-                    }
-                }
-                if (bundle_path is not None and not summary_only and report_date)
-                else {}
-            ),
-        }
-    state["data_parent_identity"] = {
-        "revision": state["revision"],
-        "data_state_sha256": bundle.compute_data_state_sha256(state),
-    }
-    return write(path, state)
 
 
 class V2Box(unittest.TestCase):
@@ -172,7 +66,7 @@ class V2Box(unittest.TestCase):
         self.brief.write_text("")
         self.new("sample")
 
-    def new(self, name, prev="first", *, parent_state=None, parent_bundle=None, parent_brief=None,
+    def new(self, name, prev="first", *, parent_bundle=None, parent_brief=None,
             start=START, end=END):
         self.work = self.base / "runs" / name
         subprocess.run([*self.launch, "init-run", "--manifest", str(self.manifest), "--profile", "example_ai",
@@ -182,10 +76,6 @@ class V2Box(unittest.TestCase):
         self.out = self.cand_dir / "bundle.json"
         self.opts = ["--manifest", str(self.manifest), "--profile", "example_ai", "--run-id", name,
                      "--start", start.isoformat(), "--end", end.isoformat(), "--prev-cutoff", prev]
-        if prev == "first" and parent_state is None:
-            parent_state = make_parent_state(self.root / "initial.json", revision=0)
-        if parent_state is not None:
-            self.opts.extend(["--parent-state", str(parent_state)])
         if parent_bundle is not None:
             self.opts.extend(["--parent-bundle", str(parent_bundle)])
         if parent_brief is not None:
@@ -267,13 +157,8 @@ class V2Box(unittest.TestCase):
         self.brief.write_text("changed brief")
         self.invoke("seal", False)
         self.brief.write_text("")
-        # Continuation requires confirmed parent state
-        pstate = make_parent_state(
-            self.root / "pstate_empty.json",
-            bundle_path=self.out,
-            brief_path=self.cand_dir / "brief.md",
-        )
-        self.new("again", END.isoformat(), parent_state=pstate,
+        # Continuation requires confirmed parent bundle
+        self.new("again", END.isoformat(),
                  parent_bundle=self.out, parent_brief=self.cand_dir / "brief.md")
         self.page("list", [])
         self.invoke("preview")
@@ -301,9 +186,7 @@ class V2Box(unittest.TestCase):
         self.page("list", [], earlier, prev)
         self.invoke("preview")
         self.invoke("seal")
-        pstate = make_parent_state(self.root / "pstate_gap.json", bundle_path=self.out,
-                                   brief_path=self.cand_dir / "brief.md")
-        self.new("gap_run", prev.isoformat(), parent_state=pstate,
+        self.new("gap_run", prev.isoformat(),
                  parent_bundle=self.out, parent_brief=self.cand_dir / "brief.md")
         self.page("list", [tweet(i) for i in range(1, 21)], next_token="secret")
         self.page("list", [tweet(i) for i in range(21, 32)], num=2, pagination_token="secret")
@@ -348,6 +231,62 @@ class V2Box(unittest.TestCase):
         write(self.out, doc)
         self.invoke("verify", False)
 
+    def test_enrichment_matches_offline_legacy_reader(self):
+        self.setup_box()
+        initial = dict(tweet(1), username="alice", text="preview is longer", urls=["a"],
+                       public_metrics={"like_count": 3, "retweet_count": None})
+        full = dict(initial, name="Alice", conversation_id="9", urls=["a", "c"],
+                    public_metrics={"like_count": 10, "retweet_count": 2},
+                    note_tweet={"text": "note", "entities": {"urls": [{"expanded_url": "b"}]}})
+        self.page("list", [initial, dict(tweet(2), text="RT @alice: repost")])
+        self.page("site/main_search", [full])
+        write(self.work / "tasks.json", dict(by_ids=["1"]))
+        self.invoke("preview")
+        write(self.work / "by_ids/b_p1.json", dict(data=[initial]))
+        preview = self.invoke("preview", extra=["--heavy-authors", "@alice"])
+        self.assertIn("折叠", Path(preview["digest_path"]).read_text())
+        self.invoke("seal", extra=["--heavy-authors", "@alice"])
+        row, = json.loads(self.out.read_bytes())["tweets"]
+        self.assertEqual(len(row.pop("origins")), 3)
+        old = runpy.run_path(str(ROOT / "box_tools/process_x_pages.py"))
+        expected, _ = old["_normalize_tweet"](initial, {}, "list")
+        notes = set()
+        for item, tag in ((full, "main_search"), (initial, "by_ids")):
+            inc, has_note = old["_normalize_tweet"](item, {}, tag)
+            old["_merge_tweet_into"](expected, inc, tag, has_note, notes)
+        expected["created_at_utc"] = START.isoformat()
+        self.assertEqual(row, expected)
+
+    def test_hotspot_tail_is_historical_next_day_and_closes_on_full_rerun(self):
+        self.setup_box(hot=True)
+        choices = dict(hotspots=dict(hot_1=dict(event="launch", query="abc")), reason="one event")
+        self.page("list", [tweet(1)])
+        write(self.work / "tasks.json", choices)
+        self.invoke("preview")
+        self.page("site/hot_1", [tweet(1)], next_token="unfinished")
+        self.invoke("preview")
+        self.invoke("seal")
+        parent = self.out
+
+        self.new("later", END.isoformat(), parent_bundle=parent, start=END, end=END + dt.timedelta(days=1))
+        self.page("list", [tweet(2, END)], start=END, end=END + dt.timedelta(days=1))
+        write(self.work / "tasks.json", dict(reason="quiet"))
+        preview = self.invoke("preview")
+        self.assertEqual(preview["plan_status"], "met")
+        self.assertEqual([t["tag"] for t in preview["tasks"]], ["list"])
+        digest = Path(preview["digest_path"]).read_text()
+        self.assertIn("活动缺口 []", digest)
+        self.assertIn("hot_1", next(line for line in digest.splitlines() if line.startswith("历史热点缺口")))
+        self.invoke("seal")
+
+        self.new("retry", END.isoformat(), parent_bundle=parent)
+        self.page("list", [tweet(1)])
+        write(self.work / "tasks.json", choices)
+        self.invoke("preview")
+        self.page("site/hot_1", [tweet(1)])
+        self.assertEqual(self.invoke("preview")["active_gaps"], [])
+        self.invoke("seal")
+
     def test_hotspot_and_pagination(self):
         self.setup_box(hot=True)
         for n in range(3):
@@ -369,9 +308,7 @@ class V2Box(unittest.TestCase):
         result = self.invoke("seal")
         self.assertEqual((result["unique_status_ids"], result["total_status_links"]), (62, 91))
         # Separate run verifies bad pagination_token stays partial
-        pstate = make_parent_state(self.root / "pstate_hot.json", bundle_path=self.out,
-                                   brief_path=self.cand_dir / "brief.md")
-        self.new("hot_bad_cursor", END.isoformat(), parent_state=pstate,
+        self.new("hot_bad_cursor", END.isoformat(),
                  parent_bundle=self.out, parent_brief=self.cand_dir / "brief.md")
         self.page("list", [tweet(1)])
         write(self.work / "tasks.json", d)
@@ -431,9 +368,8 @@ class V2Box(unittest.TestCase):
         self.invoke("verify", False, extra=["--manifest", str(self.manifest), "--profile", "wrong_profile"])
         self.assertTrue(self.invoke("verify", True, extra=["--manifest", str(self.manifest),
                                                            "--profile", "example_ai", "--brief", str(self.brief)])["citations_verified"])
-        # Same-day cutoff shift via confirmed parent state
-        pstate1 = make_parent_state(self.root / "pstate_shift1.json", bundle_path=first_bundle, brief_path=first_brief)
-        self.new("shift", END.isoformat(), parent_state=pstate1, parent_bundle=first_bundle,
+        # Same-day cutoff shift via confirmed parent bundle
+        self.new("shift", END.isoformat(), parent_bundle=first_bundle,
                  parent_brief=first_brief, start=new_start, end=new_end)
         self.page("list", [tweet(1, new_start), tweet(3, new_start)], start=new_start, end=new_end)
         self.page("site/main_search", [tweet(2, new_start)], start=new_start, end=new_end)
@@ -457,9 +393,7 @@ class V2Box(unittest.TestCase):
             self.assertEqual(installed.returncode, 0, installed.stderr + installed.stdout)
             self.assertTrue(json.loads(installed.stdout)["citations_verified"])
         # Appending a second batch of by_ids after the first batch is fetched must preview cleanly
-        pstate2 = make_parent_state(self.root / "pstate_shift2.json", revision=2,
-                                    bundle_path=shift_bundle, brief_path=shift_brief)
-        self.new("two_batch_byids", new_end.isoformat(), parent_state=pstate2, parent_bundle=shift_bundle,
+        self.new("two_batch_byids", new_end.isoformat(), parent_bundle=shift_bundle,
                  parent_brief=shift_brief, start=new_start, end=new_end)
         self.page("list", [tweet(1, new_start)], start=new_start, end=new_end)
         self.page("site/main_search", [tweet(2, new_start)], start=new_start, end=new_end)

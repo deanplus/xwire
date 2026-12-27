@@ -3,7 +3,6 @@ from collections import defaultdict
 import datetime as dt
 import hashlib
 import json
-from pathlib import Path
 import re
 
 from xwire_bundle import (
@@ -24,8 +23,6 @@ from xwire_bundle import (
     match,
     require,
     timestamp,
-    validate,
-    validate_parent_state,
 )
 
 SLICE = re.compile(r"(\d{8}T\d{6}Z)_(\d{8}T\d{6}Z)_p([1-9]\d*)\.json")
@@ -38,19 +35,6 @@ def instant(text):
 
 def span(a, b):
     return [a.isoformat(), b.isoformat()]
-
-
-def history(directory, profile, read):
-    """Read-only diagnostic reader for legacy exports/. Never used to advance formal progress."""
-    docs = []
-    if not directory.is_dir():
-        return None
-    for path in sorted(directory.iterdir()):
-        require(path.suffix == ".json", "unexpected export")
-        doc = validate(loads(read(path)), profile=profile)
-        require(path.stem == doc["audit"]["run_id"], "run identity")
-        docs.append(doc)
-    return max(docs, key=lambda d: (instant(d["cutoff_bj"]), d["audit"]["sequence"]), default=None)
 
 
 def guard(old, new):
@@ -186,8 +170,8 @@ def bind(users, aid, handle):
 
 
 class Evidence:
-    def __init__(self, lib, c, selection, frozen_by_ids=()):
-        self.lib, self.c, self.selection = lib, c, selection
+    def __init__(self, c, selection, frozen_by_ids=()):
+        self.c, self.selection = c, selection
         self.frozen_by_ids = set(frozen_by_ids)
         self.pages, self.users, self.rows, self.notes = [], {}, {}, set()
         self.identities = {}
@@ -225,27 +209,52 @@ class Evidence:
             return None, "malformed_item"
         if tid in self.rows:
             require(instant(self.rows[tid]["created_at_utc"]) == created, "conflicting status time")
+        refs = item.get("referenced_tweets")
+        refs = refs if isinstance(refs, list) else []
         if tag != "by_ids":
             if not (bounds[0] <= created < bounds[1]):
                 return None, "filtered_out_of_window"
-            if self.lib._is_reply_or_pure_rt(item):
+            if str(item.get("text") or "").startswith("RT @") or any(
+                    isinstance(ref, dict) and ref.get("type") in ("replied_to", "retweeted") for ref in refs):
                 return None, "filtered_reply_or_rt"
         elif tid not in self.frozen_by_ids:
             raise ValueError("preview ID selection first")
-        normalized = self.lib._normalize_tweet(dict(item, author_id=aid, username=self.users[aid],
-                                                   created_at=created.isoformat()), {}, tag)
-        if not normalized:
-            return None, "malformed_item"
-        row, note = normalized
-        row["created_at_utc"] = created.isoformat()
-        if tid in self.rows:
-            self.lib._merge_tweet_into(self.rows[tid], row, tag, note, self.notes)
-        else:
-            self.rows[tid] = row
-            row["origins"] = []
-            if note:
-                self.notes.add(tid)
-        self.rows[tid]["origins"].append(dict(source=tag, page_sha256=sha))
+        # Identity and time are fixed above. Only enrich missing fields on later pages.
+        username = self.users[aid]
+        pm = item.get("public_metrics")
+        pm = pm if isinstance(pm, dict) else {}
+        if tid not in self.rows:
+            self.rows[tid] = dict(
+                id=tid, author_id=aid, username=username, url=f"https://x.com/{username}/status/{tid}",
+                created_at_utc=created.isoformat(), created_at_bj=created.astimezone(BJ).strftime("%Y-%m-%d %H:%M:%S"),
+                text=text, name="", conversation_id="", referenced_tweets=[], public_metrics=dict(pm),
+                urls=[], sources=[], origins=[],
+            )
+        row = self.rows[tid]
+        note = bool(raw_note and raw_note.get("text"))
+        if (note, len(text)) > (tid in self.notes, len(row["text"])):
+            row["text"] = text
+        if note:
+            self.notes.add(tid)
+        row["name"] = row["name"] or str(item.get("name") or author.get("name") or "")
+        row["conversation_id"] = row["conversation_id"] or str(item.get("conversation_id") or "")
+        row["referenced_tweets"] = row["referenced_tweets"] or list(refs)
+        for key, value in pm.items():
+            if value is not None and row["public_metrics"].get(key) is None:
+                row["public_metrics"][key] = value
+        urls = []
+        for container in (item, raw_note or {}):
+            entities = container.get("entities")
+            if isinstance(entities, dict) and isinstance(entities.get("urls"), list):
+                urls.extend(u.get("expanded_url") for u in entities["urls"] if isinstance(u, dict))
+        if isinstance(item.get("urls"), list):
+            urls.extend(item["urls"])
+        for url in urls:
+            if isinstance(url, str) and url not in row["urls"]:
+                row["urls"].append(url)
+        if tag not in row["sources"]:
+            row["sources"].append(tag)
+        row["origins"].append(dict(source=tag, page_sha256=sha))
         return tid, None
 
     def task(self, tag, chains, bounds, query, order, kind="exhaustive"):
@@ -451,58 +460,17 @@ def require_registered(c, tag, frozen):
         require(bool(frozen.get("by_ids")), "preview ID selection first")
 
 
-def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
+def evaluate(args, work, manifest, parent_bundle, previous):
     c = manifest["collection_contract"]
     start, end = instant(args.start), instant(args.end)
     require(end - start == DAY and not start.microsecond and not end.microsecond, "invalid window")
     report_date = end.astimezone(BJ).date().isoformat()
     p = args.prev_cutoff
 
-    parent_identity = None
     sequence = 1
     prev = None if p in ("first", "unknown") else instant(p)
     require(not prev or (not prev.microsecond and prev <= end), "cutoff regression")
-    if parent_state is not None:
-        validate_parent_state(parent_state, profile=args.profile, environment=c["environment"])
-        lc = parent_state["last_confirmed"]
-        dpi = parent_state["data_parent_identity"]
-        if lc is None:
-            require(p == parent_state["initial_mode"], "prev_cutoff does not match initial parent state")
-            parent_identity = {
-                "revision": parent_state["revision"],
-                "data_state_sha256": dpi["data_state_sha256"],
-                "parent_run_id": None,
-                "parent_report_date": None,
-                "parent_sequence": 0,
-                "parent_effective_cutoff": None,
-                "summary_only": False,
-            }
-            sequence = 1
-        else:
-            valid = lc.get("effective_cutoff")
-            require((valid is None and p == "unknown")
-                    or (valid is not None and p not in ("first", "unknown") and instant(p) == instant(valid)),
-                    "previous effective cutoff changed")
-            age = (dt.date.fromisoformat(report_date) - dt.date.fromisoformat(lc["report_date"])).days
-            require(age >= 0, "parent date regression")
-            require(lc.get("summary_only", False) == (age >= RETENTION_DAYS_BJ),
-                    "summary_only must match BJ retention window")
-            if lc["report_date"] == report_date:
-                require(not lc.get("summary_only", False),
-                        "cannot replace same-day report when parent is summary_only")
-                require(parent_bundle is not None,
-                        "same-day rerun requires verified --parent-bundle matching parent state")
-            parent_identity = {
-                "revision": parent_state["revision"],
-                "data_state_sha256": dpi["data_state_sha256"],
-                "parent_run_id": lc.get("run_id"),
-                "parent_report_date": lc["report_date"],
-                "parent_sequence": lc["sequence"],
-                "parent_effective_cutoff": valid,
-                "summary_only": bool(lc.get("summary_only", False)),
-            }
-            sequence = lc["sequence"] + 1
-    elif parent_bundle is not None:
+    if parent_bundle is not None:
         valid = parent_bundle["coverage_detail"].get("effective_cutoff")
         require((valid is None and p == "unknown")
                 or (valid is not None and p not in ("first", "unknown") and instant(p) == instant(valid)),
@@ -511,7 +479,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
         sequence = int(parent_bundle["audit"].get("sequence", 1)) + 1
     else:
         require(p in ("first", "unknown"),
-                "verified --parent-bundle or --parent-state required for explicit prev_cutoff")
+                "verified --parent-bundle required for explicit prev_cutoff")
 
     choices_doc, events = choices(work, c, previous)
     files = discover(work)
@@ -519,7 +487,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
     frozen_by_ids = frozen.get("by_ids", [])
     for tag in files:
         require_registered(c, tag, frozen)
-    ev = Evidence(lib, c, choices_doc, frozen_by_ids)
+    ev = Evidence(c, choices_doc, frozen_by_ids)
     tasks = []
 
     def collect(tag, bounds, query, order, kind="exhaustive"):
@@ -587,7 +555,6 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
     require(any(t["valid_content"] for t in tasks if t["tag"] in required | {"list"}), "no successful primary page")
 
     active_gaps, expired_gaps, history_warnings, history_status, unscanned_view = carry_v3(
-        parent_state=parent_state,
         parent_bundle=parent_bundle,
         tasks=tasks,
         start=start,
@@ -639,7 +606,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
         end=args.end,
         prev=p,
         run=args.run_id,
-        parent_identity=parent_identity,
+        parent_identity=None,
         parent_bundle_digest=digest(parent_bundle) if parent_bundle is not None else None,
         main={r["path"]: r["sha256"] for r in ev.pages if r["task"] == "list" and "prior_run" not in r},
     )
@@ -687,7 +654,7 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
             run_id=args.run_id,
             environment=c["environment"],
             release_id=c["release_id"],
-            parent_identity=parent_identity,
+            parent_identity=None,
             pages=ev.pages,
             choices=choices_doc,
             previous=p,
@@ -702,13 +669,23 @@ def evaluate(args, work, manifest, lib, parent_state, parent_bundle, previous):
     return body, fixed, choices_doc
 
 
-def reader(body, args, lib):
+def reader(body, args):
     detail = body["coverage_detail"]
+    current, historical_hot = [], []
+    for gap in detail["active_gaps"]:
+        if gap["source_family"] == "hotspot" and not any(
+                t["tag"] == gap["source"] and t["query"] == gap.get("query") and not t["met"]
+                and gap["policy_sha256"] == body["audit"]["contract_sha256"]
+                and gap["interval"] in (t["uncovered"] or [t["target"]]) for t in detail["tasks"]):
+            historical_hot.append(gap)
+        else:
+            current.append(gap)
     lines = [
         f"# {body['report_date']} 预览 {body['run_status']} / 计划 {detail['plan_status']} / 历史 {detail['history_status']}",
         f"主窗 {detail['main_count']}，窗外 {detail['evidence_count']}，逻辑组 {detail['logical_groups']}，"
         f"条件子组 {detail['selected_subgroups']}，热点事件 {detail['events']}",
-        "活动缺口 " + json.dumps(detail["active_gaps"], ensure_ascii=False),
+        "活动缺口 " + json.dumps(current, ensure_ascii=False),
+        "历史热点缺口（仅留证，不自动重试） " + json.dumps(historical_hot, ensure_ascii=False),
         "过期缺口 " + json.dumps(detail["expired_gaps"], ensure_ascii=False),
         "历史警示 " + json.dumps(detail["history_warnings"], ensure_ascii=False),
     ]
@@ -719,6 +696,9 @@ def reader(body, args, lib):
                        ("窗外补读", [r for r in body["evidence_tweets"] if "gap" not in r["sources"]])):
         lines.append("## " + zone)
         for r in rows:
-            text = "折叠" if lib._should_fold_heavy(r, heavy) else r["text"]
+            pm = r["public_metrics"]
+            fold = (r["username"].lower() in heavy and int(pm.get("like_count") or 0) < 20
+                    and int(pm.get("retweet_count") or 0) < 5 and int(pm.get("bookmark_count") or 0) < 10)
+            text = "折叠" if fold else r["text"]
             lines.append(f"- {r['created_at_bj']} {r['sources']} {r['url']} {text}")
     return "\n".join(lines) + "\n"

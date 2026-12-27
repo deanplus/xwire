@@ -142,33 +142,6 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
             )
             self.assertEqual(prod_res.returncode, 0, prod_res.stderr + prod_res.stdout)
             self.assertTrue((prod_wd / "prod" / prod_cfg["profile"] / "runs" / "prod_smoke_1").is_dir())
-            # Also verify direct execution of process_x_pages.py (without bootstrap.py or trusted.sha256)
-            direct_wd = base / "prod_direct_wd"
-            direct_wd.mkdir(mode=0o700)
-            direct_raw = _make_profile(direct_wd, layout="ai")
-            direct_raw["grok_box"]["environment"] = "prod"
-            direct_cfg = config.load_profile(profile_file=_write_json(base / "prod_direct.yaml", direct_raw))
-            direct_pub = render_prompt.publish_release(direct_cfg, release_out_dir=base / "prod_direct_pub")
-            rel_dst = Path(direct_cfg["grok_box"]["box_release_dir"])
-            shutil.copytree(direct_pub["release_stage_dir"], rel_dst)
-            direct_proc = rel_dst / "scripts" / "process_x_pages.py"
-            direct_manifest = Path(direct_cfg["grok_box"]["manifest_box_target_path"])
-            r_init = subprocess.run(
-                [sys.executable, "-B", str(direct_proc), "init-run",
-                 "--manifest", str(direct_manifest), "--profile", direct_cfg["profile"], "--run-id", "direct_1"],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(r_init.returncode, 0, r_init.stderr + r_init.stdout)
-            self.assertTrue((direct_wd / "prod" / direct_cfg["profile"] / "runs" / "direct_1").is_dir())
-            self.assertTrue((direct_wd / "control" / "profile.lock").is_file())
-            # Tampered dependency still fails closed in direct mode
-            (rel_dst / "tools" / "check_links.py").write_text("# tampered\n", encoding="utf-8")
-            r_tampered = subprocess.run(
-                [sys.executable, "-B", str(direct_proc), "init-run",
-                 "--manifest", str(direct_manifest), "--profile", direct_cfg["profile"], "--run-id", "direct_2"],
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(r_tampered.returncode, 0)
             # Changing release_id or workdir changes contract_sha256
             cfg1 = config.load_profile(profile_file=_write_json(base / "p1.yaml", _make_profile(base / "w1", release_id="r1")))
             cfg2 = config.load_profile(profile_file=_write_json(base / "p2.yaml", _make_profile(base / "w1", release_id="r2")))
@@ -213,6 +186,74 @@ class TestBatch1StorageAndBootstrap(unittest.TestCase):
                 )
                 self.assertEqual(pf_cmd.returncode, 0, pf_cmd.stderr + pf_cmd.stdout)
                 self.assertTrue(json.loads(pf_cmd.stdout)["ok"])
+
+    def test_direct_install_and_same_id_update(self):
+        for layout in ("ai", "crypto"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as td:
+                base = Path(td).resolve()
+                wd = base / "box"
+                wd.mkdir(mode=0o700)
+                (wd / "control").mkdir(mode=0o700)
+                lock = wd / "control/profile.lock"
+                lock.touch(mode=0o600)
+                raw = _make_profile(wd, layout=layout)
+                raw["grok_box"]["environment"] = "prod"
+                manifest = wd / f"releases/r1/manifest-{raw['profile']}.json"
+                release = manifest.parent
+                entry = release / ("scripts" if layout == "ai" else "tools") / "process_x_pages.py"
+                pin = release / "trusted.sha256"
+
+                def run(action, *args, ok=True):
+                    result = subprocess.run([sys.executable, "-I", "-B", str(entry), action,
+                                             "--manifest", str(manifest), "--profile", raw["profile"], *args],
+                                            text=True, capture_output=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+                    return json.loads(result.stdout) if ok else result.stderr
+
+                for version in ("first", "updated"):
+                    raw["grok_box"]["editorial"]["audience"] = version
+                    cfg = config.load_profile(profile_file=_write_json(base / "profile.yaml", raw))
+                    pub = render_prompt.publish_release(cfg, release_out_dir=base / version)
+                    staged = shutil.copytree(pub["release_stage_dir"], release.with_name("new"))
+                    expected = hashlib.sha256((staged / manifest.name).read_bytes()).hexdigest()
+                    if release.exists():
+                        old = pin.read_text()
+                        self.assertNotEqual(expected, old)
+                        release.rename(release.with_name("previous"))
+                        (staged / "trusted.sha256").write_text(old)
+                        (staged / "trusted.sha256").chmod(0o400)
+                    staged.rename(release)
+                    args = ["--run-id", version]
+                    # No trust on first use, and a stale pin cannot authorize new bytes.
+                    run("init-run", *args, ok=False)
+                    pin.unlink(missing_ok=True)
+                    pin.write_text(expected)
+                    pin.chmod(0o400)
+                    with lock.open("r+") as handle:
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                        self.assertIn("busy", run("init-run", *args, ok=False))
+                    run("init-run", *args)
+                    filename = f"{START:%Y%m%dT%H%M%SZ}_{END:%Y%m%dT%H%M%SZ}_p1.json"
+                    page = _write_json(base / "page.json", dict(data=[_tweet(1)], meta=dict(
+                        result_count=1, start_time=START.isoformat(), end_time=END.isoformat())))
+                    run("stage-page", *args, "--relpath", "list/" + filename, "--source", str(page))
+                    if layout == "crypto":
+                        tasks = _write_json(base / "tasks.json", {"reason": "no hotspots in fixture"})
+                        run("stage-page", *args, "--relpath", "tasks.json", "--source", str(tasks))
+                    else:
+                        run("stage-page", *args, "--relpath", "site/main_search/" + filename, "--source", str(page))
+                    args += ["--start", START.isoformat(), "--end", END.isoformat(), "--prev-cutoff", "first"]
+                    self.assertEqual(run("preview", *args)["plan_status"], "met")
+                    br = base / "brief.md"
+                    br.write_text("https://x.com/Alice/status/1")
+                    sealed = run("seal", *args, "--brief", str(br))
+                    self.assertTrue(run("verify", sealed["bundle_path"], "--brief", str(br))["citations_verified"])
+
+                (release / "tools/check_links.py").write_text("# tampered")
+                self.assertIn("drift", run("init-run", "--run-id", "tampered", ok=False))
+                lock.unlink()
+                self.assertIn("profile.lock", run("init-run", "--run-id", "missing", ok=False))
+                self.assertFalse(lock.exists())
 
     def test_shared_publish_directory(self):
         base, _, published, cfg, first = self._setup_published_box()
