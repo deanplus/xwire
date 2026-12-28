@@ -601,7 +601,7 @@ class TestRound1ReviewFixes(unittest.TestCase):
     """Regression tests for all 6 Round-1 review blockers + 2 code optimizations."""
 
     def test_blocker1_cross_profile_budget_unregistered_unset_and_no_bypass(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"):
             root = Path(tmp)
             data_root = root / "data"
             other_root = root / "other_data"
@@ -1063,7 +1063,7 @@ class TestRound2ReviewFixes(unittest.TestCase):
     """Regression tests for all Round-2 review blockers + Opt 1."""
 
     def test_r2_blocker1_billing_root_never_inferred_from_out_dir_and_lock_anchored(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(xurl_daily, "resolve_xurl_bin", return_value="offline"):
             root = Path(tmp)
             data_a = root / "data_a"
             data_b = root / "data_b"
