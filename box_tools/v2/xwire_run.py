@@ -37,6 +37,20 @@ def span(a, b):
     return [a.isoformat(), b.isoformat()]
 
 
+def _is_missing_referenced_tweet_error(err):
+    """True only for X API includes expansion not-found errors on deleted referenced tweets."""
+    return (
+        isinstance(err, dict)
+        and err.get("section") == "includes"
+        and err.get("parameter") == "referenced_tweets.id"
+        and err.get("resource_type") == "tweet"
+        and err.get("type") in (
+            "https://api.twitter.com/2/problems/resource-not-found",
+            "https://api.x.com/2/problems/resource-not-found",
+        )
+    )
+
+
 def guard(old, new):
     """Strict same-day anti-regression guard comparing real gap ranges, unknown scopes, IDs, origins, and text."""
     if not old:
@@ -288,7 +302,16 @@ class Evidence:
 
                 require(isinstance(data.get("request", {}), dict) and not ("data" in data and "tweets" in data),
                         "ambiguous page")
-                invalid = data.get("errors") or data.get("error") or meta.get("errors") or echo("truncated")
+                top_errors = data.get("errors")
+                non_ref_errors = False
+                missing_ref_error_count = 0
+                if top_errors:
+                    if (not counts and isinstance(top_errors, list)
+                            and all(_is_missing_referenced_tweet_error(e) for e in top_errors)):
+                        missing_ref_error_count = len(top_errors)
+                    else:
+                        non_ref_errors = True
+                invalid = non_ref_errors or data.get("error") or meta.get("errors") or echo("truncated")
                 if invalid:
                     errors.add("errors_or_truncation")
                 if echo("query") not in (None, query) or echo("sort_order") not in (None, order):
@@ -339,6 +362,8 @@ class Evidence:
                 entry = dict(path=path, sha256=sha, task=tag, page=num, raw=n, valid=0, next=bool(token),
                              binding="echoed" if echo("query") and echo("sort_order") else "declared",
                              incoming="echoed" if incoming else "unknown", effective=actual)
+                if missing_ref_error_count:
+                    entry["missing_ref_errors"] = missing_ref_error_count
                 pages.append(entry)
                 self.pages.append(entry)
                 if counts:

@@ -777,6 +777,83 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
                 daily.cmd_seed_authors(prof, mock.Mock(cache_file=cache, from_file=[], no_default_packs=False))
         self.assertFalse(cache.exists())
 
+    def test_missing_referenced_tweet_error_does_not_trigger_partial(self):
+        root, cfg, manifest, exec_base = self._setup_box(hourly=True)
+        profile = cfg["profile"]
+        base = root / "shadow" / profile
+        d0_s = dt.datetime(2026, 12, 27, 0, 0, tzinfo=UTC)
+        d0_e = d0_s + DAY
+        t1 = d0_s + dt.timedelta(hours=1)
+        deleted_ref_err = {
+            "resource_id": "1000000000000000099",
+            "parameter": "referenced_tweets.id",
+            "resource_type": "tweet",
+            "section": "includes",
+            "title": "Not Found Error",
+            "value": "1000000000000000099",
+            "detail": "Could not find tweet with referenced_tweets.id: [1000000000000000099].",
+            "type": "https://api.twitter.com/2/problems/resource-not-found",
+        }
+        tw = dict(tweet(10, t1), referenced_tweets=[{"type": "quoted", "id": "1000000000000000099"}])
+        fname = f"{d0_s:%Y%m%dT%H%M%SZ}_{d0_e:%Y%m%dT%H%M%SZ}_p1.json"
+
+        # 1) Benign top-level deleted referenced tweet error on list page must NOT trigger errors_or_truncation
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "ref_missing"])
+        wf = base / "runs/ref_missing"
+        write(wf / "list" / fname, {
+            "meta": {"result_count": 1, "start_time": d0_s.isoformat(), "end_time": d0_e.isoformat()},
+            "data": [tw],
+            "errors": [deleted_ref_err],
+        })
+        self._stage_page(wf, "counts/list", _hourly_buckets(d0_s, d0_e, [t1]), d0_s, d0_e)
+        pf_ok = self._run_cmd(exec_base, manifest, profile, "preview", [
+            "--run-id", "ref_missing", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(), "--prev-cutoff", "first"
+        ])
+        list_ok = next(t for t in pf_ok["tasks"] if t["tag"] == "list")
+        self.assertNotIn("errors_or_truncation", list_ok.get("reasons", []))
+        self.assertTrue(list_ok["met"])
+        b_ref = root / "b_ref.md"
+        b_ref.write_text("https://x.com/alice/status/10\n", encoding="utf-8")
+        sealed_ok = self._run_cmd(exec_base, manifest, profile, "seal", [
+            "--run-id", "ref_missing", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+            "--prev-cutoff", "first", "--brief", str(b_ref),
+        ])
+        list_page = next(p for p in json.loads(Path(sealed_ok["bundle_path"]).read_bytes())["audit"]["pages"]
+                         if p["task"] == "list")
+        self.assertEqual(list_page["missing_ref_errors"], 1)
+
+        # 2) Mixed error (deleted ref + real error) must STILL fail closed
+        mixed_err = {"title": "Rate Limit", "detail": "Too Many Requests",
+                     "type": "https://api.twitter.com/2/problems/too-many-requests"}
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "ref_mixed"])
+        wm = base / "runs/ref_mixed"
+        write(wm / "list" / fname, {
+            "meta": {"result_count": 1, "start_time": d0_s.isoformat(), "end_time": d0_e.isoformat()},
+            "data": [tw],
+            "errors": [deleted_ref_err, mixed_err],
+        })
+        self._stage_page(wm, "counts/list", _hourly_buckets(d0_s, d0_e, [t1]), d0_s, d0_e)
+        self._stage_page(wm, "site/main_search", [tw], d0_s, d0_e)
+        pf_bad = self._run_cmd(exec_base, manifest, profile, "preview", [
+            "--run-id", "ref_mixed", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(), "--prev-cutoff", "first"
+        ])
+        list_bad = next(t for t in pf_bad["tasks"] if t["tag"] == "list")
+        self.assertIn("errors_or_truncation", list_bad.get("reasons", []))
+        self.assertFalse(list_bad["met"])
+
+        # 3) meta.errors with deleted_ref_err shape must STILL fail closed
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "ref_meta_err"])
+        wmeta = base / "runs/ref_meta_err"
+        self._stage_page(wmeta, "list", [tw], d0_s, d0_e, errors=[deleted_ref_err])
+        self._stage_page(wmeta, "counts/list", _hourly_buckets(d0_s, d0_e, [t1]), d0_s, d0_e)
+        self._stage_page(wmeta, "site/main_search", [tw], d0_s, d0_e)
+        pf_meta = self._run_cmd(exec_base, manifest, profile, "preview", [
+            "--run-id", "ref_meta_err", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(), "--prev-cutoff", "first"
+        ])
+        list_meta = next(t for t in pf_meta["tasks"] if t["tag"] == "list")
+        self.assertIn("errors_or_truncation", list_meta.get("reasons", []))
+        self.assertFalse(list_meta["met"])
+
 
 if __name__ == "__main__":
     unittest.main()
