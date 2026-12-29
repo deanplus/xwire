@@ -737,27 +737,6 @@ def build_fixture_profiles(
 
     fixture_ai_groups = [
         {
-            "id": "g1a_tools",
-            "label": "Fixture Group 1A (Tools)",
-            "query": "(from:fixture_tool_a OR from:fixture_tool_b) -is:retweet -is:reply",
-            "max_results": 20,
-            "sort_order": "relevancy",
-        },
-        {
-            "id": "g1b_labs",
-            "label": "Fixture Group 1B (Labs)",
-            "query": "(from:fixture_lab_a OR from:fixture_lab_b) -is:retweet -is:reply",
-            "max_results": 40,
-            "sort_order": "relevancy",
-        },
-        {
-            "id": "g1c_cn",
-            "label": "Fixture Group 1C (CN Labs)",
-            "query": "(from:fixture_cn_a OR from:fixture_cn_b) -is:retweet -is:reply",
-            "max_results": 20,
-            "sort_order": "relevancy",
-        },
-        {
             "id": "g2_agents",
             "label": "Fixture Group 2 (Agents)",
             "query": '("coding agent" OR MCP) (release OR benchmark) -is:retweet -is:reply',
@@ -824,12 +803,11 @@ def build_fixture_profiles(
             "legacy_grok_pack_dir": wroot / "tmp" / "grok-ai",
             "search_groups": fixture_ai_groups,
             "default_budget_usd": 4.50,
-            "search_reserve_usd": 0.80,
+            "search_reserve_usd": 0.40,
             "flex_group_id": None,
             "default_fold_authors": "fixture_author_a",
             "omitted_sources": [
                 "list_replies_and_retweets(-is:reply -is:retweet)",
-                "search_group1_time_backfill(single_relevancy_page_default)",
                 "search_groups_2_to_4_pagination(first_page_20_relevancy_only)",
             ],
         },

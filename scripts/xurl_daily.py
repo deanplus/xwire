@@ -3829,6 +3829,11 @@ def cmd_fetch(profile: dict[str, Any], args: argparse.Namespace) -> None:
             f"Est. cap    : ${budget_usd:.2f} [{budget_source}] "
             f"(list cap=${list_budget_usd:.2f}) | Mode: {mode} | Cached authors: {len(cache)}"
         )
+        if mode in ("full", "search-only") and profile["search_groups"]:
+            groups = profile["search_groups"]
+            posts = sum(args.max_search_results or g["max_results"] for g in groups)
+            print(f"Preset search: {len(groups)} groups, up to {posts} posts "
+                  f"(${posts * RATE_POST_READ:.3f} gross before dedup, excluding authors)")
         if budget_notice:
             print(f"Budget note : {budget_notice}")
         if use_fx_list:

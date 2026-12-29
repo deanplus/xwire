@@ -578,7 +578,7 @@ def _legacy_tests(core) -> None:
             assert "ai_list_gap" in m_se["coverage"]["incomplete_groups"]
         _done()
 
-        # 14. Verify AI default mode=full runs all 6 search groups even when list returns empty,
+        # 14. Verify AI default mode=full runs all configured search groups even when list returns empty,
         #     and active search groups execute BEFORE historical gap backfill
         out_order = sandbox_root / "order_test"
         with mock.patch.object(
@@ -3735,7 +3735,7 @@ def _legacy_tests(core) -> None:
         m_ff2 = json.loads((out_ff2 / "manifest.json").read_text(encoding="utf-8"))
         assert m_ff2["run_status"] == "partial"
         assert "ai_list_main" in m_ff2["coverage"]["incomplete_groups"]
-        assert "g1a_tools" in m_ff2["coverage"]["incomplete_groups"]
+        assert "g2_agents" in m_ff2["coverage"]["incomplete_groups"]
         assert any(g["status"] == "skipped_fatal_env" for g in m_ff2["groups"])
         assert m_ff2["author_resolution"]["api_resolved"] == 0
         assert m_ff2["author_resolution"]["unresolved"] == 1
@@ -3750,7 +3750,7 @@ def _legacy_tests(core) -> None:
         )
         m_ff2_merged = json.loads((out_ff2 / "manifest.json").read_text(encoding="utf-8"))
         assert m_ff2_merged["run_status"] == "partial"
-        assert "g1a_tools" in m_ff2_merged["coverage"]["incomplete_groups"]
+        assert "g2_agents" in m_ff2_merged["coverage"]["incomplete_groups"]
 
         # (i) Existing valid snapshot is PROTECTED (*.partial.json) if rerun hits fatal error mid-run
         ff2_prev_bytes = (out_ff2 / "manifest.json").read_bytes()
@@ -5043,7 +5043,7 @@ def _regressions(core):
                 fetch.reset_mock()
                 fetch.side_effect = lambda url, **kw: truncated if "relevancy" in url else page
                 core.main(cmd)
-                assert manifest.read_bytes() != original and fetch.call_count >= 7
+                assert manifest.read_bytes() != original and fetch.call_count >= 1 + len(core.AI_SEARCH_GROUPS)
             snap = root / json.loads(manifest.read_text())["tweets_file"]
             snap.write_text("[]")
             blocked("integrity")
@@ -6147,7 +6147,7 @@ def _proxy_preflight_and_balance_regressions(core):
             assert not (root / "cost_ledger.jsonl").exists()
 
     # 5. cmd_fetch abort & degraded protection (3 branches: first-run partial, mid-run uncertain stop, last-group gap preflight)
-    # 5a. First-run AI fetch: group 1 succeeds (page 1) then group 2 hits UncertainXurlOutcomeError -> stops remaining 5 groups, writes *.partial.json, NO manifest.json, exits 1
+    # 5a. First-run AI fetch: list succeeds (page 1) then first search hits UncertainXurlOutcomeError -> stops remaining groups, writes *.partial.json, NO manifest.json, exits 1
     with tempfile.TemporaryDirectory() as d, \
             mock.patch.object(core, "DEFAULT_SHARED_CACHE", Path(d) / "shared.json"), \
             mock.patch.object(core, "resolve_xurl_bin", return_value="offline"), \
@@ -6169,7 +6169,7 @@ def _proxy_preflight_and_balance_regressions(core):
             raise AssertionError("Expected SystemExit on first-run uncertain abort")
         except SystemExit as exc:
             assert exc.code == 1
-        assert m_call.call_count == 2  # did NOT burn remaining 5 search groups
+        assert m_call.call_count == 2  # did NOT burn remaining search groups
         assert not (root / "manifest.json").exists()
         pm = json.loads((root / "manifest.partial.json").read_text(encoding="utf-8"))
         assert pm["run_status"] == "partial"
@@ -6312,7 +6312,7 @@ def _proxy_preflight_and_balance_regressions(core):
 
 def _ai_batch2_regressions(core):
     """Offline regressions for Batch 2: uncertain error summaries, article partial visibility,
-    cross-directory UTC dedup diagnostics, and g1b_labs max_results=40."""
+    cross-directory UTC dedup diagnostics, and AI preset search limits."""
     import io
     from decimal import Decimal
     credits = core.xurl_credits
@@ -6819,33 +6819,28 @@ def _ai_batch2_regressions(core):
         aux_sd = next(r for r in rep_sd["runs"] if r["id"] == u_local2)["cross_directory_utc_dedup"]
         assert aux_sd["damaged_same_dir"] is True and aux_sd["evidence_complete"] is False
 
-    # 4. g1b_labs max_results=40, budget reserve, tag alignment, request params, shrinkage, override
+    # 4. Three AI first pages, reserve, request params, shrinkage and override
     ai_cfg = core.PROFILES["ai"]
     ai_groups = ai_cfg["search_groups"]
-    assert [g["id"] for g in ai_groups] == [
-        "g1a_tools", "g1b_labs", "g1c_cn", "g2_agents", "g3_zh", "g4_models_infra"
-    ]
-    g1b = next(g for g in ai_groups if g["id"] == "g1b_labs")
-    assert g1b["max_results"] == 40
-    assert all(len(g["query"]) <= 512 for g in ai_groups)
-    total_search_gross = sum(g["max_results"] for g in ai_groups) * core.RATE_POST_READ
-    assert total_search_gross <= ai_cfg["search_reserve_usd"] + 1e-9
+    assert [g["id"] for g in ai_groups] == ["g2_agents", "g3_zh", "g4_models_infra"]
+    assert all(g["max_results"] == 20 and len(g["query"]) <= 512 for g in ai_groups)
+    assert sum(g["max_results"] for g in ai_groups) * core.RATE_POST_READ == 0.30
+    assert ai_cfg["search_reserve_usd"] == 0.40
+    assert core.compute_list_budget(4.50, None, "full", ai_cfg)[0] == 4.10
 
-    # Mock AI cmd_fetch: verify g1b_labs requests max_results=40, hits 40 + next_token -> partial,
-    # budget shrinkage reduces max_results, and --max-search-results overrides 40.
     now = dt.datetime(2026, 12, 22, 8, 0, 0, tzinfo=core.TZ_BJ)
     seen_paths = []
     def _fake_ai_call(path, **kwargs):
         seen_paths.append(path)
-        if "fixture_lab_a" in path:
+        if "MCP" in path:
             m = re.search(r"max_results=(\d+)", path)
             n = int(m.group(1)) if m else 20
             return {
                 "data": [
-                    {"id": str(80000 + i), "author_id": "123", "created_at": "2026-12-21T12:00:00Z", "text": f"lab {i}"}
+                    {"id": str(80000 + i), "author_id": "123", "created_at": "2026-12-21T12:00:00Z", "text": f"agent {i}"}
                     for i in range(n)
                 ],
-                "meta": {"result_count": n, "next_token": "more_labs"},
+                "meta": {"result_count": n, "next_token": "more_agents"},
             }
         return {"data": [], "meta": {"result_count": 0}}
 
@@ -6862,13 +6857,13 @@ def _ai_batch2_regressions(core):
             "--out-dir", d, "--cache-file", str(Path(d) / "c.json"),
             "--no-seed-local", "--no-fx", "--resolve-authors", "none",
         ])
-        g1b_paths = [p for p in seen_paths if "fixture_lab_a" in p]
-        assert len(g1b_paths) == 1 and "max_results=40" in g1b_paths[0], g1b_paths
+        agent_paths = [p for p in seen_paths if "MCP" in p]
+        assert len(agent_paths) == 1 and "max_results=20" in agent_paths[0], agent_paths
         m_doc = json.loads((Path(d) / "manifest.json").read_text(encoding="utf-8"))
-        g1b_m = next(g for g in m_doc["groups"] if g["tag"] == "g1b_labs")
-        assert g1b_m["raw_count"] == 40 and g1b_m["has_more_token"] is True and g1b_m["status"] == "partial"
+        agent_m = next(g for g in m_doc["groups"] if g["tag"] == "g2_agents")
+        assert agent_m["raw_count"] == 20 and agent_m["has_more_token"] is True and agent_m["status"] == "partial"
 
-    # Explicit --max-search-results 15 overrides 40
+    # Explicit --max-search-results 15 overrides 20
     seen_paths.clear()
     with tempfile.TemporaryDirectory() as d, \
             mock.patch.object(core, "DEFAULT_SHARED_CACHE", Path(d) / "shared.json"), \
@@ -6884,10 +6879,10 @@ def _ai_batch2_regressions(core):
             "--out-dir", d, "--cache-file", str(Path(d) / "c.json"),
             "--no-seed-local", "--no-fx", "--resolve-authors", "none",
         ])
-        g1b_paths = [p for p in seen_paths if "fixture_lab_a" in p]
-        assert len(g1b_paths) == 1 and "max_results=15" in g1b_paths[0], g1b_paths
+        agent_paths = [p for p in seen_paths if "MCP" in p]
+        assert len(agent_paths) == 1 and "max_results=15" in agent_paths[0], agent_paths
 
-    # Budget-constrained shrinkage: budget=$0.15 on search-only after g1a_tools(0 posts) leaves $0.15 -> max_results shrinks to 30
+    # A $0.06 search-only budget caps the first page at 12 posts.
     seen_paths.clear()
     with tempfile.TemporaryDirectory() as d, \
             mock.patch.object(core, "DEFAULT_SHARED_CACHE", Path(d) / "shared.json"), \
@@ -6899,14 +6894,14 @@ def _ai_batch2_regressions(core):
         core.main([
             "--profile", "ai", "fetch", "--mode", "search-only", "--cutoff", "2026-12-22 08:00:00",
             "--prev-cutoff", "2026-12-21 08:00:00", "--app", "demo",
-            "--budget-usd", "0.15",
+            "--budget-usd", "0.06",
             "--out-dir", d, "--cache-file", str(Path(d) / "c.json"),
             "--no-seed-local", "--no-fx", "--resolve-authors", "none",
         ])
-        g1b_paths = [p for p in seen_paths if "fixture_lab_a" in p]
-        assert len(g1b_paths) == 1 and "max_results=30" in g1b_paths[0], g1b_paths
+        agent_paths = [p for p in seen_paths if "MCP" in p]
+        assert len(agent_paths) == 1 and "max_results=12" in agent_paths[0], agent_paths
 
-    print("AI BATCH 2 REGRESSIONS PASSED (uncertain summary, article partial, cross-dir dedup, g1b_labs=40)")
+    print("AI BATCH 2 REGRESSIONS PASSED (uncertain summary, article partial, cross-dir dedup, three AI groups)")
 
 
 def _collect_regressions(core):

@@ -116,6 +116,8 @@ def _format_box_search_groups(groups: list[dict[str, Any]], hotspot_only: bool) 
                          f"追加排序最多一屏 {g.get('extra_order') or '禁止'}")
         if notes:
             lines.append(f"   - 说明：{notes}")
+    if any(g.get("when") == "list_gap" for g in groups):
+        lines.append("- 主窗列表分页与必需对账满足则跳过 list_gap，否则逐子组列入 selected 或在 omitted 填原因。")
     return "\n".join(lines)
 
 

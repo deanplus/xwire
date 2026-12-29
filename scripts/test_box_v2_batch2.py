@@ -822,6 +822,19 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
                          if p["task"] == "list")
         self.assertEqual(list_page["missing_ref_errors"], 1)
 
+        # A missing expansion never excuses a mismatch in the main list itself.
+        self._run_cmd(exec_base, manifest, profile, "init-run", ["--run-id", "ref_mismatch"])
+        mismatch = base / "runs/ref_mismatch"
+        write(mismatch / "list" / fname, json.loads((wf / "list" / fname).read_bytes()))
+        self._stage_page(mismatch, "counts/list", _hourly_buckets(d0_s, d0_e, []), d0_s, d0_e)
+        preview = self._run_cmd(exec_base, manifest, profile, "preview", [
+            "--run-id", "ref_mismatch", "--start", d0_s.isoformat(), "--end", d0_e.isoformat(),
+            "--prev-cutoff", "first",
+        ])
+        main = next(t for t in preview["tasks"] if t["tag"] == "list")
+        self.assertEqual(main["reconciliation"], "mismatch")
+        self.assertFalse(next(t for t in preview["tasks"] if t["tag"] == "counts_list")["met"])
+
         # 2) Mixed error (deleted ref + real error) must STILL fail closed
         mixed_err = {"title": "Rate Limit", "detail": "Too Many Requests",
                      "type": "https://api.twitter.com/2/problems/too-many-requests"}
