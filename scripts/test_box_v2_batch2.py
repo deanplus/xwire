@@ -94,6 +94,48 @@ class TestBatch2V3AndConsumers(unittest.TestCase):
             m["end_time"] = end.isoformat()
         return write(file, dict(meta=m, data=rows))
 
+    def test_v2_receipt_replay_readonly(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ai_pack = Path(tmp.name) / "sample.json"
+        ai_brief = Path(tmp.name) / "sample.md"
+        ai_brief.write_text("https://x.com/alice/status/1", encoding="utf-8")
+        row = dict(id="1", author_id="2", username="alice", text="text",
+                   sources=["list"], origins=[dict(source="list", page_sha256="b"*64)], created_at_utc="2026-12-25T05:00:00Z")
+        doc = dict(bundle_version=2, profile="ai", collector="grok-box", report_date="2026-12-26",
+                   cutoff_bj="2026-12-26T08:00:00+08:00", window_start_bj="2026-12-25T08:00:00+08:00",
+                   prev_cutoff_bj=None, merged_unique_tweets=1, run_status="partial",
+                   groups=[{"tag": "list"}], coverage=dict(status="partial", incomplete_groups=[]),
+                   coverage_detail=dict(version=2, plan_status="met", tasks=[dict(
+                       tag="list", met=True, reasons=[], buckets=[{"count": 1}])]),
+                   audit=dict(run_id="sample", contract_sha256="a"*64, pages=[{"sha256":"b"*64, "task":"list"}, {"sha256":"c"*64, "task":"gap"}]),
+                   tweets=[row], evidence_tweets=[dict(row, id="3", author_id="4", username="bob", sources=["gap"],
+                       origins=[dict(source="gap", page_sha256="c"*64)],
+                       created_at_utc="2026-12-24T05:00:00Z")])
+        receipt = dict(body_sha256=bundle.digest(doc), brief_sha256=hashlib.sha256(ai_brief.read_bytes()).hexdigest(), checker_version="xwire-2",
+                       citations_verified=True, total_status_links=1, unique_status_ids=1)
+        doc["verification"] = dict(receipt, receipt_sha256=bundle.digest(receipt))
+        write(ai_pack, doc)
+        before_sha = hashlib.sha256(ai_pack.read_bytes()).hexdigest()
+        res = subprocess.run(
+            [sys.executable, "-I", "-B", str(ENTRY), "verify", str(ai_pack),
+             "--profile", "ai", "--date", "2026-12-26", "--brief", str(ai_brief)],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        out = json.loads(res.stdout)
+        self.assertTrue(out["integrity"])
+        self.assertEqual(out["bundle_version"], 2)
+        self.assertTrue(out["brief_hash_match"])
+        self.assertTrue(out["citations_verified"])
+        self.assertEqual(out["unique_status_ids"], 1)
+        doc = json.loads(ai_pack.read_bytes())
+        self.assertEqual(len(doc["tweets"]), 1)
+        self.assertEqual(len(doc["evidence_tweets"]), 1)
+        buckets_total = sum(len(t.get("buckets", [])) for t in doc["coverage_detail"]["tasks"])
+        self.assertEqual(buckets_total, 1)
+        self.assertEqual(hashlib.sha256(ai_pack.read_bytes()).hexdigest(), before_sha)
+
     def test_multiday_gap_lifecycle_no_echo_recheck_close_and_expire(self):
         """Replay: Day 1 missing slice -> Day 2 no-echo bucket match (still unverified, plan met!)
         -> Day 2b mismatched counts cannot close -> Day 3 echoed evidence closes OR Day 9 expires cleanly."""
