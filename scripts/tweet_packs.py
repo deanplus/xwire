@@ -77,6 +77,8 @@ def sidebar(payload, profile, day, list_id):
         when = datetime.fromtimestamp(((int(ident) >> 22) + 1288834974657) / 1000, BJ)
         require(start <= when < end, "outside window")
         author, text, status = row.get("username"), row.get("text"), row["text_status"]
+        if author in ("i", "I"):  # /i/status/... is a permalink without a handle.
+            author = None
         require(author is None or re.fullmatch(r"[A-Za-z0-9_]{1,15}", author), "bad author")
         require((status in ("visible", "truncated") and isinstance(text, str) and text.strip())
                 or (status in ("media_only", "unavailable") and text is None), "text status mismatch")
@@ -158,6 +160,9 @@ def combine(parts):
                         "url", "urls", "kind", "public_metrics", "conversation_id", "referenced_tweets"):
                 if row.get(key) and not t[key]:
                     t[key] = row[key]
+            if (t["url"] == f"https://x.com/i/status/{ident}" and row.get("username")
+                    and row.get("url") == f"https://x.com/{row['username']}/status/{ident}"):
+                t["url"] = row["url"]
             status = row.get("text_status") or ("visible" if row.get("text") else "unavailable")
             if not t["text_status"] or quality(status, row.get("text")) > quality(t["text_status"], t["text"]):
                 t.update(text=row.get("text") or None, text_status=status,
@@ -251,6 +256,9 @@ def serve(root, profile, day, list_id, timeout=180):
                                 errors="strict", max_num_fields=1)["data"][0]
                 server.receipt = ingest(root, profile, day, list_id, loads(data))
             except ERRORS as exc:
+                if dest.exists():
+                    server.failed = True
+                    return self.reply(409, "Sidebar file exists. Do not resubmit. Check file and refresh offline.")
                 print(f"Import rejected: {type(exc).__name__}", file=sys.stderr, flush=True)
                 return self.reply(400, "Rejected. Check input and saved files.")
             self.reply(200, server.receipt)
@@ -259,11 +267,13 @@ def serve(root, profile, day, list_id, timeout=180):
         addr = f"127.0.0.1:{server.server_port}"
         origin = "http://" + addr
         server.receipt = None
+        server.failed = False
         deadline = monotonic() + timeout
         print(origin + route, flush=True)
-        while not server.receipt and monotonic() < deadline:
+        while not server.receipt and not server.failed and monotonic() < deadline:
             server.timeout = max(0, deadline - monotonic())
             server.handle_request()
+        require(not server.failed, "sidebar file exists, verify it and refresh offline, do not resubmit")
         require(server.receipt, "import timed out")
         print(server.receipt)
 

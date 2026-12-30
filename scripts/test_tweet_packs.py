@@ -61,6 +61,14 @@ class PackTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.submit([post(1)])
 
+    def test_anonymous_permalink(self):
+        self.submit([dict(post(0), username="i")])
+        self.assertIsNone(t.refresh(*self.args)["tweets"][0]["username"])
+        url = f"https://x.com/example/status/{ID}"
+        self.api_snapshot([dict(post(0), url=url)])
+        row = t.refresh(*self.args)["tweets"][0]
+        self.assertEqual((row["username"], row["url"]), ("example", url))
+
     def test_guardrails(self):
         for rows in ([], [post(-1)], [post(86400000 << 22)], [post(0)]*2,
                      [dict(post(1), text=None)], [dict(post(1), id=123)]):
