@@ -7697,6 +7697,30 @@ def build_parser(default_profile: str = "crypto") -> argparse.ArgumentParser:
     return parser
 
 
+def _refresh_tweet_pack(profile, args, started):
+    # Optional derived view, always outside the billing and per-run locks.
+    if (_IN_SELF_TEST or args.cmd not in ("collect", "fetch", "merge", "fetch-articles")
+            or any(getattr(args, key, None) for key in
+                   ("dry_run", "offline_only", "out_dir", "profile_file", "data_root", "wiki_root"))):
+        return
+    try:
+        import tweet_packs
+        name = profile["name"]
+        if name not in ("ai", "crypto") or DATA_ROOT.resolve() != tweet_packs.ROOT:
+            return
+        if profile["work_root"].resolve() != DATA_ROOT / (name + "-daily-xurl"):
+            return
+        if args.cmd in ("fetch", "collect"):
+            stamp = parse_bj_time(args.cutoff) if args.cutoff else started - dt.timedelta(seconds=20)
+            day = stamp.date().isoformat()
+        else:
+            day = args.date or started.date().isoformat()
+        if day >= tweet_packs.FIRST:
+            tweet_packs.refresh(DATA_ROOT, name, day)
+    except (Exception, SystemExit) as exc:
+        print(f"[WARN] unified tweet pack refresh failed ({type(exc).__name__})", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None, default_profile: str = "crypto") -> None:
     parser = build_parser(default_profile=default_profile)
     args = parser.parse_args(argv)
@@ -7720,6 +7744,7 @@ def main(argv: list[str] | None = None, default_profile: str = "crypto") -> None
         data_root=getattr(args, "data_root", None),
         wiki_root=getattr(args, "wiki_root", None),
     )
+    started = _now_bj()
     if args.cmd == "fetch":
         cmd_fetch(profile, args)
     elif args.cmd == "collect":
@@ -7740,6 +7765,7 @@ def main(argv: list[str] | None = None, default_profile: str = "crypto") -> None
         cmd_fetch_articles(profile, args)
     else:
         parser.print_help()
+    _refresh_tweet_pack(profile, args, started)
 
 
 if __name__ == "__main__":
